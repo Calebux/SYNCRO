@@ -4,6 +4,8 @@ from quota_guard.tracker import QuotaTracker
 from quota_guard.degraded_mode import DegradedMode
 
 
+import utils.transport
+import utils.session
 class TestQuotaGuard(unittest.TestCase):
     def test_quota_tracker_threshold_and_exhaustion(self):
         events = []
