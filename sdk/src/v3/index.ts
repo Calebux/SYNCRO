@@ -68,3 +68,17 @@ export {
   type X402SignedPaymentPayload,
   type X402SettlementResponse,
 } from "./paid-fetch.js";
+
+export {
+  toToolDefinition,
+  executeTool,
+  createPaidTools,
+  type JsonSchema,
+  type PaidRoute,
+  type PaidRoutePrice,
+  type ProviderManifest,
+  type ToolDefinition,
+  type ToolCall,
+  type ToolResult,
+  type ExecuteToolOptions,
+} from "./tools.js";
