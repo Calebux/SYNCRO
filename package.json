@@ -33,6 +33,7 @@
     "generate:openapi": "cd backend && npm run swagger:export",
     "lint:todos": "node scripts/check-todos.mjs",
     "lint:conflicts": "node scripts/check-conflict-markers.mjs",
+    "benchmark:channel-topology": "node --experimental-strip-types scripts/measure-channel-topology.ts",
     "check:domain-naming": "node scripts/check-domain-naming.js",
     "precommit:check": "bash scripts/pre-commit-checks.sh",
     "check:migrations": "node scripts/check-migration-drift.js",

@@ -82,6 +82,9 @@ export type SettlementStatus = 'settled' | 'unsettled' | 'in_dispute';
 export interface ProviderSettlement {
   settlementId: string;
   providerId: string;
+  agentId?: string;
+  originalReceiptId?: string;
+  refundId?: string;
   routeId: string;
   receiptId: string;
   method: string;
@@ -261,6 +264,24 @@ export interface PaidReceiptPayload {
 }
 
 export interface PaidReceipt extends PaidReceiptPayload {
+  signature: string;
+}
+
+export interface RefundReceiptPayload {
+  refundId: string;
+  originalReceiptId: string;
+  providerId: string;
+  agentId: string;
+  channelId: string;
+  stateNonce: number;
+  amount: number;
+  reason: string;
+  timestamp: string;
+  signerPublicKey: string;
+  keyId: string;
+}
+
+export interface RefundReceipt extends RefundReceiptPayload {
   signature: string;
 }
 

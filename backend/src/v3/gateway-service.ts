@@ -27,6 +27,7 @@ import {
   MeterRateLimitedError,
   PaidCallRequestError,
   PaidReceipt,
+  RefundReceipt,
   PendingPayoutChange,
   ProviderRegistration,
   ProviderRevenue,
@@ -609,6 +610,7 @@ export class V3GatewayService {
 
     const settlement: RecordSettlementInput = {
       providerId: provider.providerId,
+      agentId: input.agentId,
       routeId: route.routeId,
       receiptId: receipt.receiptId,
       method: route.method,
@@ -661,6 +663,84 @@ export class V3GatewayService {
       meterDegraded: reservation.degraded || (admission?.degraded ?? false),
       degradedAdmission: admission,
     };
+  }
+
+  async refundReceipt(input: {
+    providerId: string;
+    originalReceiptId: string;
+    amount: number;
+    reason?: string;
+    refundId?: string;
+    stateNonce?: number;
+  }): Promise<{ refund: RefundReceipt; settlement: ProviderSettlement; meterReading: MeterReading }> {
+    this.getProviderOrThrow(input.providerId);
+    if (!Number.isSafeInteger(input.amount) || input.amount <= 0) {
+      throw new PaidCallRequestError('refund amount must be a positive safe integer');
+    }
+
+    const refundId = input.refundId ?? randomUUID();
+    const existing = this.providers.findRefund(refundId);
+    if (existing) {
+      const receipt = this.receipts.getRefundReceipt(refundId);
+      if (!receipt) throw new Error('refund receipt not found');
+      return {
+        refund: receipt,
+        settlement: existing,
+        meterReading: this.meter.read(receipt.agentId),
+      };
+    }
+
+    const original = await this.receipts.getReceipt(input.originalReceiptId);
+    if (!original) throw new PaidCallRequestError('original receipt not found');
+    const charge = this.providers.findSettlement(input.originalReceiptId);
+    if (!charge || charge.providerId !== input.providerId) {
+      throw new PaidCallRequestError('original receipt does not belong to this provider');
+    }
+    const alreadyRefunded = this.providers.refundedAmount(input.originalReceiptId);
+    if (input.amount > original.amount - alreadyRefunded) {
+      throw new PaidCallRequestError('refund exceeds the remaining original charge');
+    }
+
+    const refund = await this.receipts.issueRefundReceipt({
+      refundId,
+      originalReceiptId: original.receiptId,
+      providerId: input.providerId,
+      agentId: charge.agentId ?? 'unknown',
+      channelId: original.channelId,
+      stateNonce: input.stateNonce ?? original.stateNonce,
+      amount: input.amount,
+      reason: input.reason?.trim() || 'provider refund',
+    });
+
+    const settlement = this.providers.recordSettlement({
+      providerId: input.providerId,
+      agentId: charge.agentId,
+      originalReceiptId: original.receiptId,
+      refundId,
+      routeId: charge.routeId,
+      receiptId: refund.refundId,
+      method: charge.method,
+      pathPattern: charge.pathPattern,
+      unit: charge.unit,
+      quantity: 0,
+      priceStroops: 0,
+      amount: -input.amount,
+      rateCardVersion: charge.rateCardVersion,
+      rateCardEffectiveFrom: charge.rateCardEffectiveFrom,
+      status: 'settled',
+      meteredAt: refund.timestamp,
+      channelId: refund.channelId,
+    });
+
+    const meterReading = charge.agentId && this.meter.refund
+      ? this.meter.refund(charge.agentId, input.amount, refundId)
+      : this.meter.read(charge.agentId ?? 'unknown');
+
+    return { refund, settlement, meterReading };
+  }
+
+  getRefundReceipt(refundId: string): RefundReceipt | null {
+    return this.receipts.getRefundReceipt(refundId);
   }
 
   getReceipt(receiptId: string): Promise<PaidReceipt | null> {

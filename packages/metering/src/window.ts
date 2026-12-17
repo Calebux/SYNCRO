@@ -133,7 +133,7 @@ export class CurrentWindowCounter {
     if (amount <= 0) return this.counters.get(counterKey(principal, windowBoundary(meterTimestampMs, this.durationMs))) ?? 0;
     const start = windowBoundary(meterTimestampMs, this.durationMs);
     const key = counterKey(principal, start);
-    const next = (this.counters.get(key) ?? 0) + amount;
+    const next = Math.max(0, (this.counters.get(key) ?? 0) + amount);
     this.counters.set(key, next);
     return next;
   }
@@ -147,6 +147,17 @@ export class CurrentWindowCounter {
     const total = this.counters.get(key) ?? 0;
     this.counters.delete(key);
     return total;
+  }
+
+  refund(principal: string, meterTimestampMs: number, amount: number): number {
+    if (!Number.isSafeInteger(amount) || amount < 0) {
+      throw new RangeError('refund amount must be a non-negative safe integer');
+    }
+    const start = windowBoundary(meterTimestampMs, this.durationMs);
+    const key = counterKey(principal, start);
+    const next = Math.max(0, (this.counters.get(key) ?? 0) - amount);
+    this.counters.set(key, next);
+    return next;
   }
 
   /** Peek at the counter without removing it (used in tests). */
@@ -353,6 +364,11 @@ export class WindowStore {
    * @returns the running total for the window (from the in-memory counter),
    *          or `undefined` when the commit was redirected to the late ledger.
    */
+  refundUsage(principal: string, meterTimestampMs: number, amount: number, refundId: string): number {
+    void refundId;
+    return this.counter.refund(principal, meterTimestampMs, amount);
+  }
+
   recordUsage(
     principal: string,
     meterTimestampMs: number,
