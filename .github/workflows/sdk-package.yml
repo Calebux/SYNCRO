@@ -5,6 +5,11 @@ on:
     paths:
       - 'sdk/**'
       - 'shared/**'
+      - 'backend/src/v3/**'
+      - 'backend/src/services/v3/**'
+      - 'backend/src/routes/v3*'
+      - 'backend/src/routes/v3/**'
+      - 'backend/src/errors/**'
       - 'package.json'
       - 'package-lock.json'
       - '.github/workflows/sdk-package.yml'
@@ -13,9 +18,11 @@ on:
     paths:
       - 'sdk/**'
       - 'shared/**'
-      - 'package.json'
-      - 'package-lock.json'
-      - '.github/workflows/sdk-package.yml'
+      - 'backend/src/v3/**'
+      - 'backend/src/services/v3/**'
+      - 'backend/src/routes/v3*'
+      - 'backend/src/routes/v3/**'
+      - 'backend/src/errors/**'
 
 jobs:
   layout:
