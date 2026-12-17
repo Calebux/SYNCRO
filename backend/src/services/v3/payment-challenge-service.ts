@@ -176,26 +176,6 @@ function canonicalizeChallenge(value: unknown): string {
   return `{${entries.map(([key, entry]) => `${JSON.stringify(key)}:${canonicalizeChallenge(entry)}`).join(',')}}`;
 }
 
-/** Canonical channel-state message signed by the payer and checked by the gateway. */
-export function channelStateProofMessage(proof: Pick<
-  PaymentProof,
-  'channelId' | 'sequenceNumber' | 'userBalance' | 'executorBalance' | 'nonce' | 'payerAddress' | 'requestHash'
->): string {
-  const unsigned = `${proof.channelId}:${proof.sequenceNumber}:${proof.userBalance}:${proof.executorBalance}:${proof.nonce}:${proof.payerAddress}`;
-  return proof.requestHash ? `${unsigned}:${proof.requestHash}` : unsigned;
-}
-
-function verifyPayerSignature(payload: string, signature: string, payerAddress: string): boolean {
-  try {
-    return Keypair.fromPublicKey(payerAddress).verify(
-      Buffer.from(payload, 'utf8'),
-      Buffer.from(signature, 'base64'),
-    );
-  } catch {
-    return false;
-  }
-}
-
 const MAX_HEADER_LENGTH = 16_384;
 const MAX_JSON_DEPTH = 16;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
@@ -564,3 +544,24 @@ export function verifyPaymentProof(
 
   return { valid: true };
 }
+
+/** Canonical channel-state message signed by the payer and checked by the gateway. */
+export function channelStateProofMessage(proof: Pick<
+  PaymentProof,
+  'channelId' | 'sequenceNumber' | 'userBalance' | 'executorBalance' | 'nonce' | 'payerAddress' | 'requestHash'
+>): string {
+  const unsigned = `${proof.channelId}:${proof.sequenceNumber}:${proof.userBalance}:${proof.executorBalance}:${proof.nonce}:${proof.payerAddress}`;
+  return proof.requestHash ? `${unsigned}:${proof.requestHash}` : unsigned;
+}
+
+function verifyPayerSignature(payload: string, signature: string, payerAddress: string): boolean {
+  try {
+    return Keypair.fromPublicKey(payerAddress).verify(
+      Buffer.from(payload, 'utf8'),
+      Buffer.from(signature, 'base64'),
+    );
+  } catch {
+    return false;
+  }
+}
+
