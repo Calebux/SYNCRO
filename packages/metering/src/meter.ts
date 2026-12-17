@@ -100,6 +100,7 @@ export interface Meter {
   reserve(principal: string, route: string, upperBound: number): MeterReservation;
   commit(reservationId: string, actual: number): MeterCommitResult;
   release(reservationId: string): void;
+  refund?(principal: string, amount: number, refundId: string): MeterReading;
   read(principal: string): MeterReading;
 }
 
@@ -115,6 +116,7 @@ export class InMemoryAllowanceStore implements AllowanceStore {
   private readonly limits = new Map<string, number>();
   private readonly usage = new Map<string, number>();
   private readonly applied = new Set<string>();
+  private readonly refunds = new Map<string, number>();
 
   setLimit(principal: string, limit: number): void {
     this.limits.set(principal, limit);
@@ -133,6 +135,18 @@ export class InMemoryAllowanceStore implements AllowanceStore {
     if (this.applied.has(reservationId)) return;
     this.applied.add(reservationId);
     this.usage.set(principal, (this.usage.get(principal) ?? 0) + amount);
+  }
+
+  refundTotalFor(principal: string): number {
+    return this.refunds.get(principal) ?? 0;
+  }
+
+  recordRefund(refundId: string, principal: string, amount: number): boolean {
+    if (this.applied.has(refundId)) return false;
+    this.applied.add(refundId);
+    this.refunds.set(principal, (this.refunds.get(principal) ?? 0) + amount);
+    this.usage.set(principal, Math.max(0, (this.usage.get(principal) ?? 0) - amount));
+    return true;
   }
 
   resetUsage(principal: string): void {
@@ -325,6 +339,17 @@ export class InMemoryMeter implements Meter {
       return; // Nothing to release for a degraded reservation.
     }
     this.ledger.release(reservationId);
+  }
+
+  refund(principal: string, amount: number, refundId: string): MeterReading {
+    if (!Number.isSafeInteger(amount) || amount < 0) {
+      throw new RangeError('refund amount must be a non-negative safe integer');
+    }
+    const applied = this.store.recordRefund(refundId, principal, amount);
+    if (applied) {
+      this.windowStore.refundUsage(principal, this.clock(), amount, refundId);
+    }
+    return this.read(principal);
   }
 
   /**

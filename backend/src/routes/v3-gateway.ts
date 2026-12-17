@@ -170,6 +170,14 @@ const reviseRouteSchema = z
     message: 'at least one route field is required',
   });
 
+const refundSchema = z.object({
+  originalReceiptId: z.string().min(1),
+  amount: z.number().int().positive().safe(),
+  reason: z.string().trim().min(1).max(500).optional(),
+  refundId: z.string().min(1).optional(),
+  stateNonce: z.number().int().nonnegative().safe().optional(),
+});
+
 const dryRunRouteSchema = z.object({
   method: z.string().min(1),
   path: z.string().min(1),
@@ -583,6 +591,28 @@ router.get('/providers/:providerId/settlements', requireProviderAuth, (req: Requ
   }
 });
 
+router.post('/providers/:providerId/refunds', requireProviderAuth, async (req: Request, res: Response) => {
+  const parsed = refundSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    const result = await service.refundReceipt({
+      providerId: routeParam(req.params.providerId),
+      ...parsed.data,
+    });
+    return res.status(201).json({ data: result });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
+
+router.get('/providers/:providerId/refunds/:refundId', requireProviderAuth, (req: Request, res: Response) => {
+  const receipt = service.getRefundReceipt(routeParam(req.params.refundId));
+  if (!receipt) return res.status(404).json({ error: 'refund receipt not found' });
+  return res.json({ data: receipt });
+});
+
 router.get('/providers/:providerId/revenue', requireProviderAuth, (req: Request, res: Response) => {
   try {
     return res.json({ data: service.revenue(routeParam(req.params.providerId)) });
@@ -722,6 +752,12 @@ router.post('/registry/grants', (req: Request, res: Response) => {
 });
 
 // Receipt lookup stays public (deliberate decision, documented in route registry)
+router.get('/refunds/:refundId', (req: Request, res: Response) => {
+  const receipt = service.getRefundReceipt(routeParam(req.params.refundId));
+  if (!receipt) return res.status(404).json({ error: 'refund receipt not found' });
+  return res.json({ data: receipt });
+});
+
 router.get('/receipts/:receiptId', async (req: Request, res: Response) => {
   try {
     const receipt = await service.getReceipt(routeParam(req.params.receiptId));
