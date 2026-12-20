@@ -119,7 +119,16 @@ export type {
   StellarKeypair,
   PaidReceipt,
   PaidReceiptPayload,
+  PaidRequestAdapterOptions,
+  PaidResponseMetadata,
 } from "./types.js";
+
+// ─── Paid-request adapters (issue #1810) ─────────────────────────────────────
+export {
+  createAxiosPaidInterceptors,
+  createKyPaidAdapter,
+  createUndiciPaidDispatcher,
+} from "./paid-adapters.js";
 
 // ─── Merkle receipt commitments (issue #1800) ────────────────────────────────
 export {
