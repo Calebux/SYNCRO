@@ -7,6 +7,11 @@
  */
 
 import { AuthError, SyncroError, ValidationError } from "../errors.js";
+import {
+  resolveChannelContractId,
+  type DeploymentNetwork,
+  type ManifestSource,
+} from "../manifest.js";
 
 /** Scopes a caller may hold. Each channel operation requires exactly one. */
 export const CHANNEL_SCOPE = {
@@ -65,7 +70,23 @@ export interface AutoTopUpConfig {
 }
 
 export interface ChannelClientOptions {
-  contractId: string;
+  /**
+   * Contract ID of the channel contract. Optional when `network` is supplied:
+   * the ID is then resolved from the deployment manifest for that network.
+   * When both are supplied the ID must match the manifest.
+   */
+  contractId?: string;
+  /**
+   * Network whose deployment manifest supplies the channel contract ID.
+   * Required when `contractId` is omitted.
+   */
+  network?: DeploymentNetwork;
+  /**
+   * Where to read the deployment manifest from. Defaults to the manifest
+   * pinned to this SDK release. Pass `{ kind: "remote", url }` to fetch the
+   * latest signed manifest at runtime.
+   */
+  manifest?: ManifestSource;
   /** Address that signs. This is the depositor for open and top-up. */
   caller: string;
   /** Scopes the caller's credential actually grants. */
@@ -193,9 +214,6 @@ export class ChannelClient {
   private readonly samples = new Map<string, BalanceSample[]>();
 
   constructor(options: ChannelClientOptions) {
-    if (!options.contractId || typeof options.contractId !== "string") {
-      throw new ValidationError("contractId is required.");
-    }
     if (!options.caller || typeof options.caller !== "string") {
       throw new ValidationError("caller is required.");
     }
@@ -204,7 +222,7 @@ export class ChannelClient {
       assertPositive(options.autoTopUp.amount, "autoTopUp.amount");
     }
 
-    this.contractId = options.contractId;
+    this.contractId = resolveContractId(options);
     this.caller = options.caller;
     this.scopes = new Set(options.scopes);
     this.transport = options.transport;
@@ -426,6 +444,39 @@ export class ChannelClient {
       notice,
     };
   }
+}
+
+/**
+ * Resolve the channel contract ID at construction time.
+ *
+ * - `contractId` only: used as-is.
+ * - `network` only: resolved from the deployment manifest for that network.
+ * - both: the explicit ID must match the manifest, otherwise a
+ *   `SYNCRO_CONTRACT_MISMATCH` error is thrown before any call is made.
+ */
+function resolveContractId(options: ChannelClientOptions): string {
+  const explicit = options.contractId;
+  if (explicit !== undefined && (typeof explicit !== "string" || explicit.length === 0)) {
+    throw new ValidationError("contractId must be a non-empty string when supplied.");
+  }
+
+  if (!options.network) {
+    if (!explicit) {
+      throw new ValidationError(
+        "contractId is required when network is not specified.",
+      );
+    }
+    return explicit;
+  }
+
+  const resolved = resolveChannelContractId(options.network, options.manifest);
+  if (explicit && explicit !== resolved) {
+    throw new ValidationError(
+      `Configured contractId "${explicit}" does not match the deployment manifest for network "${options.network}" (expected "${resolved}").`,
+      { code: "SYNCRO_CONTRACT_MISMATCH" },
+    );
+  }
+  return resolved;
 }
 
 function burnRate(samples: readonly BalanceSample[]): bigint | null {

@@ -135,3 +135,17 @@ export type {
   MerkleProof,
   SettlementRecord,
 } from "./merkle.js";
+
+// ─── Network deployment manifest (issue #1809) ───────────────────────────────
+export {
+  resolveDeploymentManifest,
+  fetchLatestSignedManifest,
+  ManifestMismatchError,
+} from "./manifest.js";
+export type {
+  NetworkName,
+  DeploymentManifest,
+  ManifestContractIds,
+  ResolveManifestOptions,
+  FetchSignedManifestOptions,
+} from "./manifest.js";

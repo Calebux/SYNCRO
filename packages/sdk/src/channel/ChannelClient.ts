@@ -4,6 +4,8 @@ import type { AutoTopUpConfig } from '@cascade/settlement';
 export interface ChannelClientOptions {
   autoTopUp?: AutoTopUpConfig;
   now?: () => number;
+  /** Optional hook invoked when a top-up is actually performed. */
+  onTopUp?: (amount: bigint, timestamp: number) => void | Promise<void>;
 }
 
 export interface AutoTopUpLimitEvent {
@@ -21,6 +23,7 @@ const ONE_HOUR_MS = 60 * 60 * 1000;
 export class ChannelClient extends EventEmitter {
   private readonly autoTopUp?: AutoTopUpConfig;
   private readonly now: () => number;
+  private readonly onTopUp?: ChannelClientOptions['onTopUp'];
   private periodStart: number;
   private periodAmount = 0n;
   private topUpTimestamps: number[] = [];
@@ -30,6 +33,7 @@ export class ChannelClient extends EventEmitter {
     super();
     this.autoTopUp = options.autoTopUp;
     this.now = options.now ?? Date.now;
+    this.onTopUp = options.onTopUp;
     this.periodStart = this.now();
   }
 
@@ -70,7 +74,26 @@ export class ChannelClient extends EventEmitter {
 
     this.periodAmount = nextPeriodAmount;
     this.topUpTimestamps.push(now);
+    if (this.onTopUp) {
+      await this.onTopUp(amount, now);
+    }
     return true;
+  }
+
+  /** Remaining auto top-up budget for the current period, or null when unconfigured. */
+  remainingAutoTopUpBudget(): bigint | null {
+    if (!this.autoTopUp) {
+      return null;
+    }
+    const maxAmountPerPeriod =
+      this.autoTopUp.maxAmountPerPeriod ?? DEFAULT_MAX_TOP_UP_AMOUNT_PER_PERIOD;
+    const remaining = maxAmountPerPeriod - this.periodAmount;
+    return remaining > 0n ? remaining : 0n;
+  }
+
+  /** True once a guardrail has disabled further auto top-ups. */
+  isAutoTopUpStopped(): boolean {
+    return this.autoTopUpStopped;
   }
 
   private rollPeriod(now: number): void {
