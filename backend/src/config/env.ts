@@ -40,6 +40,9 @@ export const envSchema = z.object({
   SOROBAN_CONTRACT_ADDRESS: z.string().min(1, { message: 'Missing SOROBAN_CONTRACT_ADDRESS' }),
   SOROBAN_RPC_URL: z.string().url().optional(),
   STELLAR_SECRET_KEY: z.string().optional(),
+  STELLAR_SPONSOR_SECRET_KEY: z.string().optional(),
+  STELLAR_USDC_ISSUER: z.string().optional(),
+  SPONSORED_AGENT_ACCOUNTS_ENABLED: z.enum(['true', 'false']).default('false'),
   STELLAR_NETWORK_PASSPHRASE: z.string().optional(),
   STELLAR_NETWORK: z.enum(['testnet', 'mainnet', 'futurenet']).default('testnet'),
   ENABLE_BLOCKCHAIN: z.string().default('true'),
@@ -56,15 +59,40 @@ export const envSchema = z.object({
   STEALTH_PAYMENTS_ENABLED: z.string().optional(),
   STEALTH_SCAN_BATCH_SIZE: z.string().default('50'),
   PAYMENT_CHANNELS_ENABLED: z.string().optional(),
+  SPEND_FORECAST_ALERT_WINDOW_HOURS: z.string().default('24'),
   FX_ORACLE_ENABLED: z.string().optional(),
   SETTLEMENT_MIN_BATCH: z.string().default('3'),
   SETTLEMENT_MAX_BATCH: z.string().default('20'),
   SETTLEMENT_MAX_WAIT_MS: z.string().default('300000'),
   SETTLEMENT_MAX_QUEUE_DEPTH: z.string().default('500'),
   SETTLEMENT_MAX_IN_FLIGHT: z.string().default('2'),
+  PROVIDER_USAGE_WEBHOOK_URL: z.string().url().optional(),
+  PROVIDER_USAGE_WEBHOOK_SECRET: z.string().min(1).optional(),
+  // Settlement signer balance monitoring
+  SETTLEMENT_SIGNER_SECRET_KEY: z.string().optional(),
+  SETTLEMENT_SIGNER_BALANCE_WARNING_THRESHOLD: z.string().default('100'),
+  SETTLEMENT_SIGNER_BALANCE_CRITICAL_THRESHOLD: z.string().default('20'),
+  SETTLEMENT_SIGNER_BALANCE_CHECK_CRON: z.string().default('*/15 * * * *'),
   // Three-way settlement reconciliation (meter / engine / chain)
   SETTLEMENT_RECONCILIATION_ENABLED: z.string().default('true'),
   RECONCILIATION_TOLERANCE_PCT: z.string().default('1'),
+  // Usage reconciliation (issue #1445): degraded-mode replay, orphan
+  // detection, and the daily served/metered/settled report.
+  USAGE_RECONCILIATION_ENABLED: z.string().default('true'),
+  /** Cron schedule. Default 04:10 UTC daily — see jobs/usage-reconciliation-job.ts */
+  USAGE_RECONCILIATION_CRON: z.string().default('10 4 * * *'),
+  /** Length of the reconciled window, in hours. */
+  USAGE_RECONCILIATION_WINDOW_HOURS: z.string().default('24'),
+  /** Max degraded-log entries one replay pass will attempt. */
+  USAGE_REPLAY_MAX_ENTRIES: z.string().default('500'),
+  /** Failed replay attempts before an entry is abandoned and escalated. */
+  USAGE_REPLAY_MAX_ATTEMPTS: z.string().default('5'),
+  /** Grace period before metered-but-unsettled usage counts as an orphan. */
+  USAGE_SETTLEMENT_GRACE_MS: z.string().default('900000'),
+  /** Max usage rows one run hands to the settlement engine. */
+  USAGE_SETTLEMENT_MAX_HANDOFF: z.string().default('200'),
+  /** Max rows examined per orphan class per scan. */
+  USAGE_ORPHAN_SCAN_LIMIT: z.string().default('1000'),
   MERCHANT_CACHE_TTL_MS: z.string().optional(),
   UNSUBSCRIBE_SECRET: z.string().optional(),
   BACKEND_URL: z.string().default('http://localhost:3001'),
@@ -274,6 +302,13 @@ export function validateEnv(): Readonly<BackendEnv> {
     // Reject STELLAR_NETWORK=testnet in production
     if (data.STELLAR_NETWORK === 'testnet' || data.STELLAR_NETWORK === 'futurenet') {
       prodErrors.push(`STELLAR_NETWORK is set to "${data.STELLAR_NETWORK}"`);
+    }
+
+    if (data.SPONSORED_AGENT_ACCOUNTS_ENABLED === 'true') {
+      if (!data.STELLAR_USDC_ISSUER) prodErrors.push('STELLAR_USDC_ISSUER is required when sponsored agent accounts are enabled');
+      if (!data.STELLAR_SPONSOR_SECRET_KEY && !data.STELLAR_SECRET_KEY) prodErrors.push('STELLAR_SPONSOR_SECRET_KEY or STELLAR_SECRET_KEY is required when sponsored agent accounts are enabled');
+      if (data.SECRET_PROVIDER_TYPE === 'local') prodErrors.push('SECRET_PROVIDER_TYPE must be aws or vault when sponsored agent accounts are enabled in production');
+      if (data.ENABLE_BLOCKCHAIN === 'false') prodErrors.push('ENABLE_BLOCKCHAIN must be true when sponsored agent accounts are enabled');
     }
 
     // Reject ENABLE_TESTNET_ACTIONS in production

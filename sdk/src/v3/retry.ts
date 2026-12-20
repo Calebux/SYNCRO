@@ -105,6 +105,11 @@ export class LogicalCallManager {
     };
   }
 
+  /** Maximum retry span for this manager's configured policy, in milliseconds. */
+  get maxRetrySpanMs(): number {
+    return this.policy.maxTotalDurationMs;
+  }
+
   beginLogicalCall(options: LogicalCallOptions = {}): string {
     const key = options.idempotencyKey ?? randomUUID();
     if (this.usedKeys.has(key)) {
