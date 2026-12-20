@@ -11,6 +11,7 @@ export { GatewayClient, type GatewayClientOptions } from "./gateway-client.js";
 export {
   LogicalCallManager,
   IdempotencyKeyReuseError,
+  CapExhaustedError,
   type DefaultRetryPolicy,
   type RetryAttemptContext,
   type LogicalCallOptions,
@@ -27,6 +28,7 @@ export {
   GatewayScopeDeniedError,
   GatewayGrantExpiredError,
   GatewayCapExceededError,
+  GatewayAdmissionCapFullError,
   GatewayMeterInsufficientError,
   GatewayUpstreamUnavailableError,
   GatewayMeterDegradedError,

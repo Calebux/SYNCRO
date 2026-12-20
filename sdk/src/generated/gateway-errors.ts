@@ -13,6 +13,7 @@ export type GatewayErrorCode =
   | 'GATEWAY_SCOPE_DENIED'
   | 'GATEWAY_GRANT_EXPIRED'
   | 'GATEWAY_CAP_EXCEEDED'
+  | 'GATEWAY_ADMISSION_CAP_FULL'
   | 'GATEWAY_CHANNEL_EXHAUSTED'
   | 'GATEWAY_METER_INSUFFICIENT'
   | 'GATEWAY_RATE_LIMITED'
@@ -87,6 +88,7 @@ export const GatewayKeyRevokedError = createErrorClass('GATEWAY_KEY_REVOKED', 40
 export const GatewayScopeDeniedError = createErrorClass('GATEWAY_SCOPE_DENIED', 403, 'request_access', false, 'The credential is not authorized for this scope.');
 export const GatewayGrantExpiredError = createErrorClass('GATEWAY_GRANT_EXPIRED', 403, 'refresh_grant', false, 'The payment grant has expired.');
 export const GatewayCapExceededError = createErrorClass('GATEWAY_CAP_EXCEEDED', 403, 'request_cap_increase', false, 'The credential spending cap has been exceeded.');
+export const GatewayAdmissionCapFullError = createErrorClass('GATEWAY_ADMISSION_CAP_FULL', 503, 'wait', true, 'Gateway admission rejected: capacity is temporarily full. Retry after the indicated delay.', 1);
 export const GatewayChannelExhaustedError = createErrorClass('GATEWAY_CHANNEL_EXHAUSTED', 402, 'fund_channel', false, 'Payment channel balance is exhausted.');
 export const GatewayMeterInsufficientError = createErrorClass('GATEWAY_METER_INSUFFICIENT', 402, 'fund_meter', false, 'Meter balance is insufficient for this request.');
 export const GatewayRateLimitedError = createErrorClass('GATEWAY_RATE_LIMITED', 429, 'wait', true, 'Gateway rate limit exceeded.', 1);
@@ -104,6 +106,7 @@ const ERROR_BY_CODE = {
   GATEWAY_SCOPE_DENIED: GatewayScopeDeniedError,
   GATEWAY_GRANT_EXPIRED: GatewayGrantExpiredError,
   GATEWAY_CAP_EXCEEDED: GatewayCapExceededError,
+  GATEWAY_ADMISSION_CAP_FULL: GatewayAdmissionCapFullError,
   GATEWAY_CHANNEL_EXHAUSTED: GatewayChannelExhaustedError,
   GATEWAY_METER_INSUFFICIENT: GatewayMeterInsufficientError,
   GATEWAY_RATE_LIMITED: GatewayRateLimitedError,
@@ -132,6 +135,7 @@ const RETRY_DEFAULTS = {
   GATEWAY_SCOPE_DENIED: { retryable: false, supportsRetryAfter: false },
   GATEWAY_GRANT_EXPIRED: { retryable: false, supportsRetryAfter: false },
   GATEWAY_CAP_EXCEEDED: { retryable: false, supportsRetryAfter: false },
+  GATEWAY_ADMISSION_CAP_FULL: { retryable: true, supportsRetryAfter: true },
   GATEWAY_CHANNEL_EXHAUSTED: { retryable: false, supportsRetryAfter: false },
   GATEWAY_METER_INSUFFICIENT: { retryable: false, supportsRetryAfter: false },
   GATEWAY_RATE_LIMITED: { retryable: true, supportsRetryAfter: true },
