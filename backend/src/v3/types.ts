@@ -1,6 +1,7 @@
 import type { DegradedPolicy } from '../../../packages/metering/src/degraded-admission';
 import type { RateLimitPolicy } from '../../../packages/metering/src/rate-limit';
 import type { RouteUnit } from './pricing';
+import type { RoutePattern } from './route-pattern';
 
 export type ProviderMode = 'staging' | 'production';
 
@@ -47,6 +48,12 @@ export interface RegisteredRoute {
   scopeKey: string;
   /** Per-route rate-limit override; falls back to the provider default (#1447). */
   rateLimit?: RateLimitPolicy;
+  /**
+   * Compiled pattern matcher for this route — built once at registration so
+   * matching never rebuilds a RegExp on the hot path (#1959).  Not serialised
+   * to JSON.
+   */
+  compiledPattern: RoutePattern;
   createdAt: string;
 }
 

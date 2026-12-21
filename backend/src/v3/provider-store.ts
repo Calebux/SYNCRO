@@ -14,6 +14,8 @@ import {
   SettlementStatus,
 } from './types';
 import { assertPositiveSafeInteger, ROUTE_UNITS, type RouteUnit } from './pricing';
+export { compilePattern, RoutePattern } from './route-pattern';
+import { compilePattern } from './route-pattern';
 
 export interface RegisterProviderInput {
   identity: string;
@@ -409,11 +411,14 @@ export class InMemoryProviderStore {
     if (duplicate) {
       throw new Error('route already registered for provider');
     }
+    // Compile once; throws on an invalid pattern before anything is persisted.
+    const compiledPattern = compilePattern(pattern);
     const routeId = randomUUID();
     const route: RegisteredRoute = {
       routeId,
       providerId: input.providerId,
       pathPattern: pattern,
+      compiledPattern,
       method,
       unit: input.unit,
       priceStroops: input.priceStroops,
@@ -477,6 +482,10 @@ export class InMemoryProviderStore {
           ? normalizeRateLimitPolicy(patch.rateLimit)
           : existing.rateLimit,
     };
+    // Recompile whenever the pattern changes.
+    const nextPattern = next.pathPattern;
+    next.compiledPattern =
+      nextPattern === existing.pathPattern ? existing.compiledPattern : compilePattern(nextPattern);
     next.scopeKey = buildScopeKey(next.method, next.pathPattern);
 
     assertPositiveSafeInteger(next.priceStroops, 'priceStroops');
@@ -618,7 +627,7 @@ export class InMemoryProviderStore {
       (route) =>
         route.providerId === providerId &&
         route.method === normalized &&
-        pathMatchesPattern(requestPath, route.pathPattern),
+        route.compiledPattern.test(requestPath),
     );
     matches.sort((a, b) => compareSpecificity(a.pathPattern, b.pathPattern));
     return matches[0] ?? null;
@@ -702,9 +711,22 @@ export function assertNetworkForMode(mode: ProviderMode, network: ProviderNetwor
   }
 }
 
+// ---------------------------------------------------------------------------
+// Route-pattern grammar (issue #1959) — implementation in route-pattern.ts
+// ---------------------------------------------------------------------------
+// compilePattern and RoutePattern are re-exported above.
+// The store uses compilePattern internally and stores the result on each route.
+
 /**
  * Order two path patterns by specificity (most specific first).
- * See `findRoute` for the documented precedence rules.
+ * See `findRoute` for the documented precedence rules (#1698, #1959).
+ *
+ * Specificity order, comparing `/`-separated segments left to right:
+ *   1. At the first differing segment, a static segment beats `*`, and `*`
+ *      beats `**`.
+ *   2. When all shared segments agree, the longer (more-segments) pattern wins.
+ *   3. Lexicographic order as a deterministic final tie-break (two identical
+ *      patterns cannot coexist — registration rejects them).
  */
 function compareSpecificity(a: string, b: string): number {
   if (a === b) return 0;
@@ -713,22 +735,18 @@ function compareSpecificity(a: string, b: string): number {
   const shared = Math.min(segA.length, segB.length);
   for (let i = 0; i < shared; i += 1) {
     if (segA[i] === segB[i]) continue;
-    // At the first differing segment, a static segment beats a wildcard.
-    const wildA = segA[i].includes('*');
-    const wildB = segB[i].includes('*');
-    if (wildA !== wildB) return wildA ? 1 : -1;
+    const rankA = segRank(segA[i]);
+    const rankB = segRank(segB[i]);
+    if (rankA !== rankB) return rankA - rankB; // lower rank = more specific
     return segA[i] < segB[i] ? -1 : 1;
   }
-  // All shared segments equal: the longer pattern is more specific.
   if (segA.length !== segB.length) return segB.length - segA.length;
   return a < b ? -1 : 1;
 }
 
-function pathMatchesPattern(path: string, pattern: string): boolean {
-  const regex = new RegExp(
-    `^${pattern
-      .replace(/[.+?^${}()|[\]\\*]/g, '\\$&')
-      .replace(/\\\*/g, '.*')}$`,
-  );
-  return regex.test(path);
+/** Lower is more specific: 0 = literal, 1 = single wildcard, 2 = globstar. */
+function segRank(seg: string): number {
+  if (seg === '**') return 2;
+  if (seg === '*') return 1;
+  return 0;
 }
