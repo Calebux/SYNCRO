@@ -27,17 +27,53 @@ export function calculateChargeStroops(priceStroops: number, units: number): num
   return amount;
 }
 
-export function extractMeasuredQuantity(extractor: string, responseBody: unknown): number {
-  if (extractor === 'constant:1') return 1;
+/** Parsed form of a valid `quantityExtractor` value. */
+export type ParsedExtractor =
+  | { kind: 'constant' }
+  | { kind: 'jsonpath'; segments: string[] };
 
-  const segments = extractor.match(/^\$\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)$/)?.[1]
-    .split('.');
-  if (!segments || typeof responseBody !== 'object' || responseBody === null) {
-    throw new Error(`unsupported quantity extractor: ${extractor}`);
+/**
+ * Parse and validate a `quantityExtractor` string against the closed grammar
+ * defined in #1615.
+ *
+ * Valid forms:
+ *   - `constant:1`
+ *   - `$.field` or `$.field.nested` — dot-notation JSONPath, segments must
+ *     start with a letter or underscore and contain only letters, digits, and
+ *     underscores.
+ *
+ * Throws a descriptive `Error` for anything outside that grammar so the error
+ * can be surfaced at route registration (HTTP 400) rather than on the first
+ * paid call (#1951).
+ */
+export function parseQuantityExtractor(extractor: string): ParsedExtractor {
+  if (extractor === 'constant:1') {
+    return { kind: 'constant' };
+  }
+
+  const match = extractor.match(
+    /^\$\.([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)$/,
+  );
+  if (!match) {
+    throw new Error(
+      `invalid quantityExtractor "${extractor}": must be "constant:1" or a dot-notation JSONPath like "$.usage.tokens"`,
+    );
+  }
+
+  return { kind: 'jsonpath', segments: match[1].split('.') };
+}
+
+export function extractMeasuredQuantity(extractor: string, responseBody: unknown): number {
+  const parsed = parseQuantityExtractor(extractor);
+
+  if (parsed.kind === 'constant') return 1;
+
+  if (typeof responseBody !== 'object' || responseBody === null) {
+    throw new Error(`quantity extractor did not resolve: ${extractor}`);
   }
 
   let value: unknown = responseBody;
-  for (const segment of segments) {
+  for (const segment of parsed.segments) {
     if (typeof value !== 'object' || value === null || !(segment in value)) {
       throw new Error(`quantity extractor did not resolve: ${extractor}`);
     }

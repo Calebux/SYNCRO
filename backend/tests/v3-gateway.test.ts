@@ -619,4 +619,96 @@ describe('v3 gateway routes', () => {
       expect(changeRes.body.data.newAddress).toBe(newKp.publicKey());
     });
   });
+
+  // ── Issue #1952: upstream body-read fix ─────────────────────────────────
+
+  describe('upstream body pass-through (#1952)', () => {
+    async function onboardAndRoute(app: express.Express, agentId: string) {
+      const { providerId, providerSecret } = await onboardProvider(app);
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/routes`)
+        .set('x-provider-key', providerSecret)
+        .send({
+          pathPattern: '/data/*',
+          method: 'POST',
+          unit: 'call',
+          priceStroops: 1,
+          quantityExtractor: 'constant:1',
+        })
+        .expect(201);
+      await request(app).post('/api/v3/registry/grants').send({
+        agentId,
+        scopes: ['POST:/data/*'],
+      }).expect(201);
+      return providerId;
+    }
+
+    it('passes through a text/plain upstream response as-is', async () => {
+      const app = buildApp();
+      const providerId = await onboardAndRoute(app, 'agent-text');
+
+      (global as any).fetch = jest.fn().mockResolvedValue({
+        status: 200,
+        headers: {
+          get: (name: string) => name === 'content-type' ? 'text/plain; charset=utf-8' : null,
+        },
+        async text() { return 'hello world'; },
+        async arrayBuffer() { return Buffer.from('hello world').buffer; },
+      });
+
+      const res = await request(app)
+        .post('/api/v3/gateway/paid')
+        .set('x-syncro-agent-id', 'agent-text')
+        .send({ providerId, path: '/data/file.txt', channelId: 'ch-text', stateNonce: 1 });
+
+      expect(res.status).toBe(200);
+      expect(res.text).toBe('hello world');
+      expect(res.headers['content-type']).toMatch(/text\/plain/);
+      expect(res.headers['x-syncro-receipt-url']).toBeTruthy();
+    });
+
+    it('passes through an empty 204 No Content response without error', async () => {
+      const app = buildApp();
+      const providerId = await onboardAndRoute(app, 'agent-204');
+
+      (global as any).fetch = jest.fn().mockResolvedValue({
+        status: 204,
+        headers: {
+          get: (_name: string) => null,
+        },
+        async text() { return ''; },
+        async arrayBuffer() { return new ArrayBuffer(0); },
+      });
+
+      const res = await request(app)
+        .post('/api/v3/gateway/paid')
+        .set('x-syncro-agent-id', 'agent-204')
+        .send({ providerId, path: '/data/task', channelId: 'ch-204', stateNonce: 2 });
+
+      expect(res.status).toBe(204);
+      expect(res.headers['x-syncro-receipt-url']).toBeTruthy();
+    });
+
+    it('JSON upstream still works after the body-read fix', async () => {
+      const app = buildApp();
+      const providerId = await onboardAndRoute(app, 'agent-json');
+
+      (global as any).fetch = jest.fn().mockResolvedValue({
+        status: 200,
+        headers: {
+          get: (name: string) => name === 'content-type' ? 'application/json' : null,
+        },
+        async text() { return '{"result":"ok"}'; },
+      });
+
+      const res = await request(app)
+        .post('/api/v3/gateway/paid')
+        .set('x-syncro-agent-id', 'agent-json')
+        .send({ providerId, path: '/data/query', channelId: 'ch-json', stateNonce: 3 });
+
+      expect(res.status).toBe(200);
+      expect(res.body).toEqual({ result: 'ok' });
+      expect(res.headers['x-syncro-receipt-url']).toBeTruthy();
+    });
+  });
 });

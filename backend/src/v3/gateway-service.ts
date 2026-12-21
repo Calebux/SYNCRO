@@ -43,6 +43,12 @@ import { calculateChargeStroops, extractMeasuredQuantity, roundBillableUnits } f
 export interface UpstreamResult {
   status: number;
   body: unknown;
+  /**
+   * The `Content-Type` value returned by the upstream, normalised to lower
+   * case without parameters (e.g. `"application/json"`, `"text/plain"`).
+   * Absent when the upstream sent no Content-Type header.
+   */
+  contentType?: string;
 }
 
 export interface UpstreamCaller {
