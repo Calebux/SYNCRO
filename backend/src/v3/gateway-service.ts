@@ -6,6 +6,7 @@ import { OverageError } from '../../../packages/metering/src/errors';
 import {
   InMemoryProviderStore,
   assertNetworkForMode,
+  validatePaidCallPath,
   RecordSettlementInput,
   RegisterProviderInput,
   RegisterRouteInput,
@@ -478,7 +479,17 @@ export class V3GatewayService {
     // mainnet traffic refused); production requires the mainnet runtime.
     assertNetworkForMode(provider.mode, process.env.STELLAR_NETWORK);
 
-    const route = this.providers.findRoute(input.providerId, input.method, input.path);
+    // Path security (#1950): validate before route matching or upstream call.
+    // validatePaidCallPath throws a plain Error on any violation; map it to
+    // PaidCallRequestError (400) so the taxonomy code is correct.
+    let safePath: string;
+    try {
+      safePath = validatePaidCallPath(input.path);
+    } catch {
+      throw new PaidCallRequestError('invalid paid-call path');
+    }
+
+    const route = this.providers.findRoute(input.providerId, input.method, safePath);
     if (!route) {
       throw new PaidCallRequestError('route not registered for provider');
     }
@@ -560,7 +571,7 @@ export class V3GatewayService {
       upstream = await this.upstream.call({
         upstreamBaseUrl: provider.upstreamBaseUrl,
         method: input.method,
-        path: input.path,
+        path: safePath,
         body: input.body,
       });
     } catch (err) {
@@ -584,7 +595,38 @@ export class V3GatewayService {
     const measuredQuantity = extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body);
     const actualUnits = roundBillableUnits(measuredQuantity);
     if (actualUnits > upperBoundUnits) {
-      this.meter.commit(reservation.id, upperBoundStroops);
+      // -----------------------------------------------------------------------
+      // Over-limit path (#1956): the upstream returned more usage than the
+      // route's maxBillableUnits cap. Chosen outcome: release the reservation
+      // and bill nothing.
+      //
+      // Rationale: the cap is a provider-configured limit on this route.
+      // Exceeding it is a misconfiguration on the provider's side, not the
+      // agent's. Charging the full upper bound would take money from the agent
+      // with no matching receipt or settlement — the original bug. Releasing
+      // is the correct remedy: the money stays with the agent, the provider
+      // can raise maxBillableUnits, and the error is surfaced to both sides.
+      // -----------------------------------------------------------------------
+      this.meter.release(reservation.id);
+      this.degraded?.rollback(admission?.holdId ?? null);
+
+      // Fire-and-forget: notify the provider so they can raise maxBillableUnits.
+      // We do not await this — a notification failure must never block the
+      // error response to the agent.
+      void v3NotificationDispatch.dispatch({
+        eventType: 'route_usage_capped',
+        targetUserId: provider.identity,
+        payload: {
+          providerId: provider.providerId,
+          routeId: route.routeId,
+          scopeKey: route.scopeKey,
+          measuredUnits: actualUnits,
+          maxBillableUnits: upperBoundUnits,
+          agentId: input.agentId,
+          detectedAt: new Date().toISOString(),
+        },
+      });
+
       throw new PaidCallRequestError('measured usage exceeded the route admission maximum');
     }
     const amount = calculateChargeStroops(rateCard.priceStroops, actualUnits);
@@ -603,7 +645,7 @@ export class V3GatewayService {
       channelId: input.channelId,
       stateNonce: input.stateNonce,
       requestMethod: input.method,
-      requestPath: input.path,
+      requestPath: safePath,
       requestQuery: input.query,
     });
 

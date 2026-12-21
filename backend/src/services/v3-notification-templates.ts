@@ -11,6 +11,7 @@ import {
   PayoutChangeRequestedPayload,
   PayoutChangeAppliedPayload,
   PayoutChangeCancelledPayload,
+  RouteUsageCappedPayload,
 } from '../types/v3-notifications';
 
 function fmtAmount(value: number, currency = 'USD'): string {
@@ -319,6 +320,18 @@ function renderPayoutChangeCancelled(
   return { title, body, html, priority: priorityFor('payout_change_cancelled'), url: '/provider/payout' };
 }
 
+function renderRouteUsageCapped(
+  payload: RouteUsageCappedPayload,
+): RenderedV3Notification {
+  const { routeId, scopeKey, measuredUnits, maxBillableUnits, agentId, detectedAt } = payload;
+  const title = "Route cap exceeded: " + scopeKey;
+  const body =
+    "The upstream returned " + measuredUnits + " units for route " + scopeKey +
+    " (routeId: " + routeId + "), which exceeds the cap of " + maxBillableUnits +
+    ". The call was not charged. Raise maxBillableUnits on this route to allow" +
+    " these requests through. (agent: " + agentId + ", detected: " + detectedAt + ")";
+  return { title, body, priority: priorityFor("route_usage_capped") };
+}
 export function renderV3Notification(
   eventType: V3NotificationEventType,
   payload: any,
@@ -344,6 +357,8 @@ export function renderV3Notification(
       return renderPayoutChangeApplied(payload as PayoutChangeAppliedPayload);
     case 'payout_change_cancelled':
       return renderPayoutChangeCancelled(payload as PayoutChangeCancelledPayload);
+    case 'route_usage_capped':
+      return renderRouteUsageCapped(payload as RouteUsageCappedPayload);
     default:
       return {
         title: 'SYNCRO notification',
