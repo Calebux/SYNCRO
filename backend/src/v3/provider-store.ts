@@ -87,21 +87,50 @@ export interface CreatePayoutChangeInput {
   providerId: string;
   newAddress: string;
   challengeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
   requestedBy: string;
   coolingOffMs: number;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
 }
 
 /** Input for cancelling a pending payout address change. */
 export interface CancelPayoutChangeInput {
   providerId: string;
   changeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
   requestedBy: string;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
 }
 
 /** Input for applying a pending payout address change after the cooling-off window. */
 export interface ApplyPayoutChangeInput {
   providerId: string;
   changeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
+  requestedBy: string;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+/**
+ * Input for an operator override that shortens a pending payout change's
+ * cooling-off window (#1971). `coolingOffMs` must already be floored by the
+ * caller; the store only ever brings an apply time forward.
+ */
+export interface ShortenPayoutChangeCoolingOffInput {
+  changeId: string;
+  coolingOffMs: number;
 }
 
 function nowIso(): string {
@@ -297,6 +326,29 @@ export class InMemoryProviderStore {
   }
 
   /**
+   * Operator override (#1971): bring a pending payout change's cooling-off
+   * window forward. The new deadline is measured from the override, and the
+   * call is a no-op when it would not actually shorten the existing window.
+   * Callers must floor `coolingOffMs` and write an operator audit entry.
+   */
+  shortenPendingPayoutChangeCoolingOff(input: ShortenPayoutChangeCoolingOffInput): PendingPayoutChange {
+    const change = this.pendingPayoutChanges.get(input.changeId);
+    if (!change) {
+      throw new Error('pending payout change not found');
+    }
+    if (change.status !== 'pending') {
+      throw new Error('pending payout change is not in pending state');
+    }
+    const nextDeadline = new Date(Date.now() + input.coolingOffMs).toISOString();
+    if (Date.parse(nextDeadline) >= Date.parse(change.coolsDownUntil)) {
+      return change;
+    }
+    change.coolsDownUntil = nextDeadline;
+    this.pendingPayoutChanges.set(input.changeId, change);
+    return change;
+  }
+
+  /**
    * Apply a pending payout address change after the cooling-off window.
    * Settlements during the window went to the old address; after this
    * call, new settlements go to the new address.
@@ -308,6 +360,11 @@ export class InMemoryProviderStore {
     }
     if (change.status !== 'pending') {
       throw new Error('pending payout change is not in pending state');
+    }
+    // The cooling-off window is a server-side delay (#1610/#1971): refuse to
+    // apply while it is still running, no matter how the change was created.
+    if (Date.now() < Date.parse(change.coolsDownUntil)) {
+      throw new Error('cooling-off window has not elapsed');
     }
     const provider = this.getProvider(change.providerId);
     if (!provider) {
@@ -332,6 +389,15 @@ export class InMemoryProviderStore {
         (change) => change.providerId === providerId && change.status === 'pending',
       ) ?? null
     );
+  }
+
+  /**
+   * Return a pending payout change by id, or null if none exists or it is no
+   * longer pending.
+   */
+  getPendingPayoutChangeById(changeId: string): PendingPayoutChange | null {
+    const change = this.pendingPayoutChanges.get(changeId);
+    return change && change.status === 'pending' ? change : null;
   }
 
   /**
