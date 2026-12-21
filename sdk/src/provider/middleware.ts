@@ -1,3 +1,4 @@
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
 import { pricing, type RoutePricing, type PricingDeclarationInput, type RoutePricingRule } from './pricing.js';
 
 export interface SyncroReceipt {
@@ -102,8 +103,8 @@ export function metered<
     warnServeFreeOnce();
   }
 
-  const headerName = options.headerName || 'X-Syncro-Payment-Proof';
-  const receiptHeaderName = options.receiptHeaderName || 'X-Syncro-Receipt';
+  const headerName = options.headerName || GATEWAY_PROTOCOL_HEADERS.PROVIDER_PAYMENT_PROOF;
+  const receiptHeaderName = options.receiptHeaderName || GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT;
 
   return async (req: Req, res: Res, next: MeteredNext) => {
     const method = req.method ?? '';
@@ -132,7 +133,7 @@ export function metered<
     const proof = headerValue(headers[headerName.toLowerCase()]) ||
                   headerValue(headers[headerName]) ||
                   headerValue(headers['authorization'])?.replace(/^Bearer\s+/i, '') ||
-                  headerValue(headers['payment-signature']);
+                  headerValue(headers[GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE.toLowerCase()]);
 
     try {
       let isVerified = false;
@@ -163,7 +164,10 @@ export function metered<
         };
 
         if (typeof res.setHeader === 'function') {
-          res.setHeader('PAYMENT-REQUIRED', Buffer.from(JSON.stringify(paymentRequiredPayload)).toString('base64'));
+          res.setHeader(
+            GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED,
+            Buffer.from(JSON.stringify(paymentRequiredPayload)).toString('base64'),
+          );
         }
 
         if (typeof res.status === 'function') {
@@ -223,7 +227,7 @@ export function metered<
         return next();
       } else {
         if (typeof res.setHeader === 'function') {
-          res.setHeader('Retry-After', '5');
+          res.setHeader(GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER, '5');
         }
         if (typeof res.status === 'function') {
           return res.status(503).json({

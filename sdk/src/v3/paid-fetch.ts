@@ -1,3 +1,5 @@
+import { GATEWAY_PROTOCOL_HEADERS } from "@syncro/shared/gateway-protocol";
+
 // ─────────────────────────────────────────────────────────────────────────────
 // x402 & Gateway v3 protocol types
 // ─────────────────────────────────────────────────────────────────────────────
@@ -203,7 +205,10 @@ export function createPaidFetch(config: PaidFetchConfig): typeof fetch {
     };
 
     const retryHeaders = new Headers(init.headers);
-    retryHeaders.set("PAYMENT-SIGNATURE", serialisePaymentSignatureHeader(signedPayload));
+    retryHeaders.set(
+      GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE,
+      serialisePaymentSignatureHeader(signedPayload),
+    );
 
     const retryResponse = await fetchImpl(input, {
       ...init,
@@ -503,8 +508,8 @@ export function parsePaymentRequiredHeader(
     typeof input === "string"
       ? input
       : "headers" in input
-        ? input.headers.get("PAYMENT-REQUIRED")
-        : input.get("PAYMENT-REQUIRED");
+        ? input.headers.get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED)
+        : input.get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED);
   if (!header) return null;
   const parsed = decodeCanonicalBase64Json(header);
   if (!parsed || !isValidPaymentRequired(parsed)) {
@@ -546,8 +551,8 @@ export function parsePaymentResponseHeader(
     typeof input === "string"
       ? input
       : "headers" in input
-        ? input.headers.get("PAYMENT-RESPONSE")
-        : input.get("PAYMENT-RESPONSE");
+        ? input.headers.get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE)
+        : input.get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE);
   if (!header) return null;
   const parsed = decodeCanonicalBase64Json(header);
   if (!parsed || !isValidPaymentReceipt(parsed)) {

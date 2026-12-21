@@ -1,4 +1,5 @@
 import type { Response } from 'express';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
 import logger from '../config/logger';
 import { getRequestId } from '../middleware/requestContext';
 import gatewayTaxonomy from './gateway-taxonomy.json';
@@ -173,7 +174,7 @@ export function sendGatewayError(res: Response, error: unknown): Response {
   });
 
   if (publicError.retryAfterSeconds !== undefined) {
-    res.setHeader('Retry-After', String(publicError.retryAfterSeconds));
+    res.setHeader(GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER, String(publicError.retryAfterSeconds));
   }
 
   const { httpStatus, ...body } = publicError;

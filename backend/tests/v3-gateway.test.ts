@@ -3,6 +3,8 @@ import request from 'supertest';
 import { Keypair } from '@stellar/stellar-sdk';
 import v3GatewayRouter from '../src/routes/v3-gateway';
 import { decodeReceiptHeader, verifyReceipt } from '../../sdk/src/receipts';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
+import { parsePaymentRequiredHeader, serialisePaymentSignatureHeader } from '../../sdk/src/v3/index';
 
 describe('v3 gateway routes', () => {
   beforeEach(() => {
@@ -50,6 +52,44 @@ describe('v3 gateway routes', () => {
       .expect(200);
 
     return { providerId, providerSecret, keypair: kp };
+  }
+
+  async function signX402PaidCall(
+    app: express.Express,
+    agentId: string,
+    payload: Record<string, unknown>,
+  ) {
+    const challengeRes = await request(app)
+      .post('/api/v3/gateway/paid')
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .send(payload)
+      .expect(402);
+
+    const header = challengeRes.headers[GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED.toLowerCase()] as string;
+    const challenge = parsePaymentRequiredHeader(header);
+    expect(challenge?.x402Version).toBe(2);
+    const accepted = challenge!.accepts![0]!;
+
+    const paymentSignature = serialisePaymentSignatureHeader({
+      x402Version: 2,
+      accepted: {
+        scheme: accepted.scheme,
+        network: accepted.network!,
+        amount: accepted.amount!,
+        asset: accepted.asset!,
+        payTo: accepted.payTo!,
+        ...(accepted.maxTimeoutSeconds !== undefined ? { maxTimeoutSeconds: accepted.maxTimeoutSeconds } : {}),
+      },
+      payload: {
+        signature: Buffer.from(`sig_${payload.channelId}_${payload.stateNonce}`).toString('hex'),
+      },
+    });
+
+    return request(app)
+      .post('/api/v3/gateway/paid')
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .set(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE, paymentSignature)
+      .send(payload);
   }
 
   it('rejects out-of-scope before upstream call', async () => {
@@ -108,19 +148,16 @@ describe('v3 gateway routes', () => {
       scopes: ['POST:/echo/*'],
     }).expect(201);
 
-    const paid = await request(app)
-      .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', 'agent-a')
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: 'channel-2',
-        stateNonce: 8,
-      })
-      .expect(200);
+    const paid = await signX402PaidCall(app, 'agent-a', {
+      providerId,
+      path: '/echo/task',
+      channelId: 'channel-2',
+      stateNonce: 8,
+    }).expect(200);
 
-    const compact = paid.header['x-syncro-receipt'] as string;
-    const receiptUrl = paid.header['x-syncro-receipt-url'] as string;
+    expect(paid.header[GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE.toLowerCase()]).toBeTruthy();
+    const compact = paid.header[GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT.toLowerCase()] as string;
+    const receiptUrl = paid.header[GATEWAY_PROTOCOL_HEADERS.RECEIPT_URL.toLowerCase()] as string;
     expect(compact).toBeTruthy();
     expect(receiptUrl).toContain('/api/v3/receipts/');
 
@@ -154,19 +191,15 @@ describe('v3 gateway routes', () => {
         scopes: ['POST:/echo/*'],
       }).expect(201);
 
-      const paid = await request(app)
-        .post('/api/v3/gateway/paid')
-        .set('x-syncro-agent-id', agentId)
-        .send({
-          providerId,
-          path: '/echo/task',
-          quantity,
-          channelId: `channel-${agentId}`,
-          stateNonce: 1,
-        })
-        .expect(200);
+      const paid = await signX402PaidCall(app, agentId, {
+        providerId,
+        path: '/echo/task',
+        quantity,
+        channelId: `channel-${agentId}`,
+        stateNonce: 1,
+      }).expect(200);
 
-      const receipt = decodeReceiptHeader(paid.header['x-syncro-receipt']);
+      const receipt = decodeReceiptHeader(paid.header[GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT.toLowerCase()]);
       expect(receipt.quantity).toBe(1);
     }
   });
@@ -181,15 +214,12 @@ describe('v3 gateway routes', () => {
       scopes: ['POST:/echo/*'],
     }).expect(201);
 
-    const res = await request(app)
-      .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', 'agent-a')
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: 'channel-1',
-        stateNonce: 1,
-      });
+    const res = await signX402PaidCall(app, 'agent-a', {
+      providerId,
+      path: '/echo/task',
+      channelId: 'channel-1',
+      stateNonce: 1,
+    });
 
     expect(res.status).toBe(400);
     expect(res.body.code).toBe('GATEWAY_BAD_REQUEST');
@@ -217,15 +247,12 @@ describe('v3 gateway routes', () => {
       scopes: ['POST:/echo/*'],
     }).expect(201);
 
-    const res = await request(app)
-      .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', 'agent-a')
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: 'channel-1',
-        stateNonce: 1,
-      });
+    const res = await signX402PaidCall(app, 'agent-a', {
+      providerId,
+      path: '/echo/task',
+      channelId: 'channel-1',
+      stateNonce: 1,
+    });
 
     expect(res.status).toBe(503);
     expect(res.body.code).toBe('GATEWAY_UPSTREAM_UNAVAILABLE');

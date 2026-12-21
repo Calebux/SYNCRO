@@ -3,6 +3,8 @@ import request from 'supertest';
 import { Keypair } from '@stellar/stellar-sdk';
 import v3GatewayRouter from '../src/routes/v3-gateway';
 import { InMemoryProviderStore } from '../src/v3/provider-store';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
+import { parsePaymentRequiredHeader, serialisePaymentSignatureHeader } from '../../sdk/src/v3/index';
 
 describe('provider console reads', () => {
   beforeEach(() => {
@@ -73,15 +75,39 @@ describe('provider console reads', () => {
       scopes: ['POST:/echo/task'],
     }).expect(201);
 
+    const payload = {
+      providerId,
+      path: '/echo/task',
+      channelId: 'channel-console',
+      stateNonce: 1,
+    };
+    const challengeRes = await request(app)
+      .post('/api/v3/gateway/paid')
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, 'agent-console')
+      .send(payload)
+      .expect(402);
+    const challenge = parsePaymentRequiredHeader(
+      challengeRes.headers[GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED.toLowerCase()] as string,
+    );
+    const accepted = challenge!.accepts![0]!;
+    const paymentSignature = serialisePaymentSignatureHeader({
+      x402Version: 2,
+      accepted: {
+        scheme: accepted.scheme,
+        network: accepted.network!,
+        amount: accepted.amount!,
+        asset: accepted.asset!,
+        payTo: accepted.payTo!,
+        ...(accepted.maxTimeoutSeconds !== undefined ? { maxTimeoutSeconds: accepted.maxTimeoutSeconds } : {}),
+      },
+      payload: { signature: Buffer.from('sig_console_1').toString('hex') },
+    });
+
     await request(app)
       .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', 'agent-console')
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: 'channel-console',
-        stateNonce: 1,
-      })
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, 'agent-console')
+      .set(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE, paymentSignature)
+      .send(payload)
       .expect(200);
 
     const revised = await request(app)

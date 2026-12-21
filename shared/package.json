@@ -36,6 +36,12 @@
       "format-amount": [
         "src/logic/format-amount.ts"
       ],
+      "asset-units": [
+        "src/logic/asset-units.ts"
+      ],
+      "gateway-protocol": [
+        "src/types/gateway-protocol.ts"
+      ],
       "rpc-client": [
         "src/platform/rpc-client.ts"
       ],
@@ -127,6 +133,16 @@
       "types": "./src/logic/format-amount.ts",
       "import": "./src/logic/format-amount.ts",
       "require": "./dist/logic/format-amount.js"
+    },
+    "./asset-units": {
+      "types": "./src/logic/asset-units.ts",
+      "import": "./src/logic/asset-units.ts",
+      "require": "./dist/logic/asset-units.js"
+    },
+    "./gateway-protocol": {
+      "types": "./src/types/gateway-protocol.ts",
+      "import": "./src/types/gateway-protocol.ts",
+      "require": "./dist/types/gateway-protocol.js"
     },
     "./rpc-client": {
       "types": "./src/platform/rpc-client.ts",

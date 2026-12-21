@@ -126,7 +126,8 @@ inputs directly.
 
 | Field | Source (who controls it) | Verification (how it is checked) |
 |---|---|---|
-| `x-syncro-agent-id` header | Consumer (untrusted) | Required; looked up in the agent registry and scope-checked via `ScopeEnforcer` before `processPaidCall`; never trusted as identity proof on its own |
+| `x-syncro-agent-id` header | Consumer (untrusted) | Optional hint when `Authorization` is present (must match credential); looked up in the agent registry and scope-checked via `ScopeEnforcer` inside the unified `createGatewayLifecycle()` pipeline; never trusted as payment proof |
+| `PAYMENT-SIGNATURE` header | Consumer (untrusted) | Required on every paid call; verified by `verifyX402PaymentSignature` (base-unit amount check, network/asset/recipient binding, replay protection via nonce store, optional Ed25519 signature check) or `verifyPaymentProof` (channel state, sequence monotonicity, HMAC/Ed25519 signature, replay protection) |
 | `providerId` (body) | Consumer (untrusted) | Must match a registered provider; route lookup fails closed when unknown |
 | `path` (body) | Consumer (untrusted) | Must match a registered route for the provider; otherwise rejected (`route not registered`) |
 | `upstreamMethod` (body) | Consumer (untrusted) | Default `POST`; constrained to the route's registered method |

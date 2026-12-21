@@ -1,5 +1,12 @@
+import express from 'express';
+import http from 'node:http';
+import request from 'supertest';
+import { Keypair } from '@stellar/stellar-sdk';
 import { describe, expect, it } from 'vitest';
 import gatewayTaxonomy from '../src/errors/gateway-taxonomy.json';
+import v3GatewayRouter, { meter } from '../src/routes/v3-gateway';
+import { receiptService } from '../src/v3/receipt-runtime';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
 import {
   sendGatewayError,
   taxonomyEntry,
@@ -364,5 +371,119 @@ describe('Issue #1872: Consumer-driven contract tests between the SDK and the Ga
         },
       }),
     ).toThrow(SdkGatewayContractMismatchError);
+  });
+
+  it('Issue #1984: drives POST /api/v3/gateway/paid end-to-end with @syncro/sdk createPaidFetch', async () => {
+    const prevTestnet = process.env.ENABLE_TESTNET_ACTIONS;
+    const prevNetwork = process.env.STELLAR_NETWORK;
+    const prevFetch = globalThis.fetch;
+    process.env.ENABLE_TESTNET_ACTIONS = 'true';
+    process.env.STELLAR_NETWORK = 'testnet';
+
+    const app = express();
+    app.use(express.json());
+    app.use('/api/v3', v3GatewayRouter);
+
+    const server = http.createServer(app);
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    const address = server.address() as { port: number };
+    const baseUrl = `http://127.0.0.1:${address.port}`;
+
+    try {
+      // Onboard provider and register a priced route
+      const kp = Keypair.random();
+      const registerRes = await request(app).post('/api/v3/providers').send({
+        identity: 'provider-sdk-contract',
+        payoutAddress: kp.publicKey(),
+        upstreamBaseUrl: 'https://provider.example',
+        agreementTerms: 'tos:v1',
+        mode: 'staging',
+      }).expect(201);
+      const providerId = registerRes.body.data.providerId as string;
+      const providerSecret = registerRes.body.data.providerSecret as string;
+
+      const challengeRes = await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .send({});
+      const signature = Buffer.from(
+        kp.sign(Buffer.from(challengeRes.body.data.challenge as string)),
+      ).toString('base64');
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .send({ signature })
+        .expect(200);
+
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/routes`)
+        .set(GATEWAY_PROTOCOL_HEADERS.PROVIDER_KEY, providerSecret)
+        .send({
+          pathPattern: '/echo/*',
+          method: 'POST',
+          unit: 'call',
+          priceStroops: 37, // sub-cent: 0.0000037 USDC/call
+          quantityExtractor: 'constant:1',
+        })
+        .expect(201);
+
+      const agentId = 'agent-sdk-paid-fetch-contract';
+      await request(app).post('/api/v3/registry/grants').send({
+        agentId,
+        scopes: ['POST:/echo/*'],
+      }).expect(201);
+      meter.setLimit(agentId, 1_000_000);
+
+      // Stub only the upstream provider HTTP call; let paidFetch talk to our live Express server
+      const realFetch = prevFetch;
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith('https://provider.example')) {
+          return new Response(JSON.stringify({ ok: true, echoed: true }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        }
+        return realFetch(input, init);
+      }) as typeof fetch;
+
+      const gatewayPublicKey = receiptService.getReceiptPublicKeys()[0]!.publicKeyPem;
+      const payerKeys = generateKeyPairSync('ed25519');
+      const paidFetch = createPaidFetch({
+        gatewayPublicKey,
+        sign: (payload) => signEd25519(null, Buffer.from(payload), payerKeys.privateKey).toString('hex'),
+        fetchImpl: realFetch,
+      });
+
+      const res = await paidFetch(`${baseUrl}/api/v3/gateway/paid`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          [GATEWAY_PROTOCOL_HEADERS.AGENT_ID]: agentId,
+        },
+        body: JSON.stringify({
+          providerId,
+          path: '/echo/hello',
+          channelId: 'chan-sdk-contract-1',
+          stateNonce: 1,
+        }),
+      });
+
+      expect(res.status).toBe(200);
+      expect(res.headers.get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE)).toBeTruthy();
+      expect(res.headers.get(GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT)).toBeTruthy();
+      expect(res.headers.get(GATEWAY_PROTOCOL_HEADERS.RECEIPT_URL)).toContain('/api/v3/receipts/');
+      expect(res.receipt?.success).toBe(true);
+      expect(res.receipt?.network).toBe('stellar:testnet');
+      expect(res.receipt?.transaction).toBeTruthy();
+
+      const body = await res.json();
+      expect(body).toEqual({ ok: true, echoed: true });
+    } finally {
+      globalThis.fetch = prevFetch;
+      if (prevTestnet === undefined) delete process.env.ENABLE_TESTNET_ACTIONS;
+      else process.env.ENABLE_TESTNET_ACTIONS = prevTestnet;
+      if (prevNetwork === undefined) delete process.env.STELLAR_NETWORK;
+      else process.env.STELLAR_NETWORK = prevNetwork;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

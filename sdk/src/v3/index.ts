@@ -1,4 +1,11 @@
 export {
+  GATEWAY_PROTOCOL_HEADERS,
+  STELLAR_ASSET_DECIMALS,
+  DEFAULT_GATEWAY_ASSET_DECIMALS,
+  type GatewayProtocolHeaderName,
+} from "@syncro/shared/gateway-protocol";
+
+export {
   verifyReceipt,
   type IndependentReceipt,
   type VerifyReceiptInput,

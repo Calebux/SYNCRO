@@ -1,6 +1,7 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { Keypair } from '@stellar/stellar-sdk';
 import { z } from 'zod';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
 import {
   createGatewayLifecycle,
   GatewayRequest,
@@ -17,6 +18,7 @@ import { unitEconomicsService } from '../../services/v3/unit-economics-service';
 import { optionalAuthenticate, AuthenticatedRequest, UserRole } from '../../middleware/auth';
 import { meteredRouteRegistry } from '../../services/v3/metering-units';
 import { receiptService } from '../../v3/receipt-runtime';
+import { computeAssetAmount } from '../../v3/pricing';
 
 /**
  * Minimal view of the provider registry needed to authorize the unit-economics
@@ -56,7 +58,7 @@ function defaultProviderDirectory(): ProviderDirectory {
   // until the endpoint that needs it is actually called.
   const load = (): ProviderDirectory => {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { v3GatewayService } = require('./v3-gateway') as {
+    const { v3GatewayService } = require('../v3-gateway') as {
       v3GatewayService: { readProvider(providerId: string): { payoutAddress: string } };
     };
     return {
@@ -190,7 +192,11 @@ export function createV3GatewayRouter(
 
     const routeId = query.data.routeId ?? 'proxy';
     const routeConfig = meteredRouteRegistry.getRouteConfig(`/api/v3/gateway/${routeId}`);
-    const amount = Math.round(routeConfig.reservationBound * routeConfig.unitPrice * 100) / 100;
+    const computed = computeAssetAmount(
+      routeConfig.reservationBound,
+      routeConfig.unitPrice,
+      routeConfig.settlementAsset,
+    );
     const contract = process.env.SOROBAN_CONTRACT_ADDRESS;
     if (!contract) {
       return res.status(503).json({
@@ -201,15 +207,17 @@ export function createV3GatewayRouter(
 
     const { challenge, headerValue } = generatePaymentChallenge({
       settlementAsset: routeConfig.settlementAsset,
-      amount: String(amount),
+      amount: computed.decimalString,
       rate: String(routeConfig.unitPrice),
       contract,
       chain: `stellar:${process.env.STELLAR_NETWORK ?? 'testnet'}`,
     }, (message) => receiptService.signMessage(message));
-    res.setHeader('PAYMENT-REQUIRED', headerValue);
+    res.setHeader(GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED, headerValue);
     return res.status(402).json({
       error: 'Payment required: machine-readable payment instruction challenge',
       challenge,
+      amountBaseUnits: computed.baseUnitsString,
+      assetDecimals: computed.decimals,
     });
   });
 
