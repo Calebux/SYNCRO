@@ -7,6 +7,7 @@ import {
   meterReservationTracker,
   UpstreamProvider,
 } from '../../services/v3/gateway-lifecycle';
+import { resolveIdentity } from '../../services/v3/gateway-lifecycle';
 import {
   generatePaymentChallenge,
   parsePaymentProof,
@@ -244,5 +245,13 @@ export function createV3GatewayRouter(
 
   return router;
 }
+
+/**
+ * Re-export the lifecycle identity resolver so other routers (e.g. the
+ * `/api/v3/gateway/paid` handler in `v3-gateway.ts`) can authenticate the
+ * calling agent from a session token, API key, or signed request instead of
+ * trusting the `x-syncro-agent-id` header (#1946).
+ */
+export { resolveIdentity };
 
 export default createV3GatewayRouter();
