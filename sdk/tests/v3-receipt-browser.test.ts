@@ -1,11 +1,13 @@
 import { generateKeyPairSync, sign } from 'node:crypto';
 import type { PaidReceipt } from '../src/types.js';
+import { Money } from "../src/money.js";
 import { verifyReceiptInBrowser } from '../src/v3/receipt-browser.js';
 
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
 const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
 
 function canonicalize(value: unknown): string {
+  if (value instanceof Money) return canonicalize(value.toJSON());
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalize).join(',')}]`;
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
@@ -19,7 +21,7 @@ function makeReceipt(): PaidReceipt {
     route: '/v3/resource',
     unit: 'request',
     quantity: 1,
-    amount: 12,
+    amount: new Money(12n, "USDC", 7).toJSON(),
     rateCardVersion: 'v1',
     exchangeRate: null,
     channelId: 'channel-1',
@@ -30,6 +32,7 @@ function makeReceipt(): PaidReceipt {
   };
   return {
     ...payload,
+    amount: Money.fromJSON(payload.amount),
     signature: sign(null, Buffer.from(canonicalize(payload)), privateKey).toString('base64'),
   };
 }
@@ -57,9 +60,20 @@ describe('verifyReceiptInBrowser', () => {
   });
 
   it('rejects a tampered receipt', async () => {
-    await expect(verifyReceiptInBrowser({ ...makeReceipt(), amount: 99 }, keys)).resolves.toEqual({
+    const receipt = makeReceipt();
+    await expect(verifyReceiptInBrowser({
+      ...receipt,
+      amount: receipt.amount.add(new Money(1n, "USDC", 7)),
+    }, keys)).resolves.toEqual({
       ok: false,
       reason: 'bad_signature',
+    });
+  });
+
+  it('rejects number amounts as malformed', async () => {
+    await expect(verifyReceiptInBrowser({ ...makeReceipt(), amount: 99 }, keys)).resolves.toEqual({
+      ok: false,
+      reason: 'malformed_receipt',
     });
   });
 

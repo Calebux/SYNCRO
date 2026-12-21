@@ -7,6 +7,9 @@ import {
   type ChannelScope,
   type ChannelTransport,
 } from "../src/channels/index.js";
+import { Money } from "../src/money.js";
+
+const money = (minorUnits: bigint) => new Money(minorUnits, "CTOKEN", 7);
 
 const ALL_SCOPES = Object.values(CHANNEL_SCOPE) as ChannelScope[];
 
@@ -126,7 +129,7 @@ function client(options: {
   scopes: readonly ChannelScope[];
   chain: MemoryChannelChain;
   now: () => number;
-  autoTopUp?: { floor: bigint; amount: bigint };
+  autoTopUp?: { floor: Money; amount: Money };
 }): ChannelClient {
   return new ChannelClient({
     contractId: "CCHANNEL",
@@ -146,18 +149,18 @@ describe("ChannelClient", () => {
       scopes: ALL_SCOPES,
       chain,
       now: () => now,
-      autoTopUp: { floor: 40n, amount: 30n },
+      autoTopUp: { floor: money(40n), amount: money(30n) },
     });
 
     const opened = await channels.open({
       counterparty: "GCOUNTER",
       token: "CTOKEN",
-      deposit: 100n,
+      deposit: money(100n),
       disputeWindowSeconds: 3600n,
     });
 
-    expect(opened.balance).toBe(100n);
-    expect(opened.counterpartyBalance).toBe(0n);
+    expect(opened.balance.minorUnits).toBe(100n);
+    expect(opened.counterpartyBalance.minorUnits).toBe(0n);
     expect(opened.state).toBe("open");
     expect(opened.disputeDeadline).toBe(1_700_000_000n + 3600n);
     expect(await channels.getBurnRate(opened.id)).toBeNull();
@@ -165,28 +168,28 @@ describe("ChannelClient", () => {
     chain.debit(opened.id, 20n);
     now += 10_000;
     const watched = await channels.getBalance(opened.id);
-    expect(watched.balance).toBe(80n);
-    expect(watched.burnRatePerSecond).toBe(2n);
+    expect(watched.balance.minorUnits).toBe(80n);
+    expect(watched.burnRatePerSecond?.minorUnits).toBe(2n);
 
-    await channels.topUp(opened.id, 20n);
+    await channels.topUp(opened.id, money(20n));
     const topped = await channels.getBalance(opened.id);
-    expect(topped.balance).toBe(100n);
+    expect(topped.balance.minorUnits).toBe(100n);
 
     chain.debit(opened.id, 60n);
     now += 10_000;
     const funded = await channels.ensureFunded(opened.id);
     expect(funded.toppedUp).toBe(true);
-    expect(funded.amount).toBe(30n);
-    expect(funded.balance).toBe(70n);
+    expect(funded.amount.minorUnits).toBe(30n);
+    expect(funded.balance.minorUnits).toBe(70n);
 
     const stillFunded = await channels.ensureFunded(opened.id);
     expect(stillFunded.toppedUp).toBe(false);
-    expect(stillFunded.amount).toBe(0n);
+    expect(stillFunded.amount.minorUnits).toBe(0n);
 
     const closing = await channels.initiateClose({
       channelId: opened.id,
-      balanceA: 60n,
-      balanceB: 10n,
+      balanceA: money(60n),
+      balanceB: money(10n),
       sequence: 3n,
     });
     expect(closing.channel.state).toBe("closing");
@@ -201,7 +204,7 @@ describe("ChannelClient", () => {
     now = Number(closing.challenge.availableAt) * 1000 + 1000;
     const closed = await channels.finalize(opened.id, closing.channel.sequence);
     expect(closed.state).toBe("closed");
-    expect(closed.balance).toBe(60n);
+    expect(closed.balance.minorUnits).toBe(60n);
   });
 
   it("rejects operations outside the caller scope before calling the transport", async () => {
@@ -211,14 +214,14 @@ describe("ChannelClient", () => {
       scopes: [CHANNEL_SCOPE.read],
       chain,
       now,
-      autoTopUp: { floor: 10n, amount: 10n },
+      autoTopUp: { floor: money(10n), amount: money(10n) },
     });
 
     await expect(
       channels.open({
         counterparty: "GCOUNTER",
         token: "CTOKEN",
-        deposit: 100n,
+        deposit: money(100n),
         disputeWindowSeconds: 60n,
       }),
     ).rejects.toMatchObject({
@@ -226,9 +229,9 @@ describe("ChannelClient", () => {
       requiredScope: CHANNEL_SCOPE.open,
     });
 
-    await expect(channels.topUp(1n, 5n)).rejects.toBeInstanceOf(ChannelScopeError);
+    await expect(channels.topUp(1n, money(5n))).rejects.toBeInstanceOf(ChannelScopeError);
     await expect(
-      channels.initiateClose({ channelId: 1n, balanceA: 1n, balanceB: 0n, sequence: 1n }),
+      channels.initiateClose({ channelId: 1n, balanceA: money(1n), balanceB: money(0n), sequence: 1n }),
     ).rejects.toBeInstanceOf(ChannelScopeError);
     await expect(channels.finalize(1n, 1n)).rejects.toBeInstanceOf(ChannelScopeError);
     await expect(channels.ensureFunded(1n)).rejects.toBeInstanceOf(ChannelScopeError);
@@ -257,10 +260,27 @@ describe("ChannelClient", () => {
       channels.open({
         counterparty: "GCOUNTER",
         token: "CTOKEN",
-        deposit: 0n,
+        deposit: money(0n),
         disputeWindowSeconds: 60n,
       }),
     ).rejects.toBeInstanceOf(ValidationError);
+    expect(chain.calls).toEqual([]);
+  });
+
+  it("rejects numeric channel amounts and mismatched token metadata before transport calls", async () => {
+    const now = () => 1_700_000_000_000;
+    const chain = new MemoryChannelChain(now);
+    const channels = client({ scopes: ALL_SCOPES, chain, now });
+
+    await expect(channels.topUp(1n, 5 as never)).rejects.toBeInstanceOf(ValidationError);
+    await expect(
+      channels.open({
+        counterparty: "GCOUNTER",
+        token: "CTOKEN",
+        deposit: new Money(10n, "OTHER", 7),
+        disputeWindowSeconds: 60n,
+      }),
+    ).rejects.toThrow(/assetCode/);
     expect(chain.calls).toEqual([]);
   });
 });

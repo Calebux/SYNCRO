@@ -17,8 +17,8 @@ describe('import-openapi CLI', () => {
     expect(spec.paths['/pets'].post).toBeDefined();
     
     // Validate vendor extension
-    expect(spec.paths['/pets'].post['x-syncro-price']).toBe(0.05);
-    expect(spec.paths['/pets/{petId}'].put['x-syncro-price']).toBe(0.03);
+    expect(spec.paths['/pets'].post['x-syncro-price']).toBe('0.05');
+    expect(spec.paths['/pets/{petId}'].put['x-syncro-price']).toBe('0.03');
   });
 
   it('should recognize operations with descriptions', () => {
@@ -33,17 +33,17 @@ describe('import-openapi CLI', () => {
     const pricingPath = resolve(__dirname, '../../../test-fixtures/expected-pricing.json');
     const pricing = JSON.parse(readFileSync(pricingPath, 'utf-8'));
     
-    expect(pricing.defaultPrice).toBe(0.01);
+    expect(pricing.defaultPrice).toEqual({ minorUnits: '1000000', assetCode: 'USDC', decimals: 7 });
     expect(pricing.currency).toBe('USDC');
     expect(pricing.routes).toBeDefined();
     
     // Check specific routes
     expect(pricing.routes['GET /pets']).toBeDefined();
-    expect(pricing.routes['GET /pets'].price).toBe(0.01);
+    expect(pricing.routes['GET /pets'].price).toEqual({ minorUnits: '1000000', assetCode: 'USDC', decimals: 7 });
     expect(pricing.routes['GET /pets'].description).toBe('List all pets');
     
     // Check vendor extension was respected
-    expect(pricing.routes['POST /pets'].price).toBe(0.05);
-    expect(pricing.routes['PUT /pets/{petId}'].price).toBe(0.03);
+    expect(pricing.routes['POST /pets'].price).toEqual({ minorUnits: '5000000', assetCode: 'USDC', decimals: 7 });
+    expect(pricing.routes['PUT /pets/{petId}'].price).toEqual({ minorUnits: '3000000', assetCode: 'USDC', decimals: 7 });
   });
 });

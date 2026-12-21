@@ -1,4 +1,5 @@
 import { cryptoPrimitives } from './crypto/node.js';
+import { Money } from "./money.js";
 
 /**
  * Canonical SYNCRO outbound webhook event types.
@@ -18,14 +19,14 @@ export interface SyncroWebhookEventPayloadMap {
     subscription_id: string;
     subscription_name: string;
     renewal_date: string;
-    amount: number;
+    amount: Money;
     currency: string;
   };
   'subscription.renewed': {
     subscription_id: string;
     subscription_name: string;
     renewed_at: string;
-    amount: number;
+    amount: Money;
     currency: string;
   };
   'subscription.renewal_failed': {
@@ -164,7 +165,18 @@ export function parseVerifiedWebhookEvent(
   }
 
   try {
-    return JSON.parse(rawBody) as SyncroWebhookEvent;
+    const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+    if (typeof parsed.data !== "object" || parsed.data === null) return null;
+    if (parsed.type === "subscription.renewal_due" || parsed.type === "subscription.renewed") {
+      const data = parsed.data as Record<string, unknown>;
+      const amount = Money.fromJSON(data.amount);
+      if (data.currency !== amount.assetCode) return null;
+      return {
+        ...parsed,
+        data: { ...data, amount },
+      } as SyncroWebhookEvent;
+    }
+    return parsed as SyncroWebhookEvent;
   } catch {
     return null;
   }

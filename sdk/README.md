@@ -83,14 +83,14 @@ gateway key are returned as 402 responses without signing or retrying.
 ## Configuration
 
 ```typescript
-import { pricing, metered, hostedGateway } from "@syncro/sdk";
+import { Money, pricing, metered, hostedGateway } from "@syncro/sdk";
 
-// Route pricing — match HTTP method + path to a price
+// Route pricing — amounts are decimal strings, never floating-point numbers
 const route = pricing({
-  defaultPrice: 0.01,
+  defaultPrice: Money.parse("0.01", "USDC", 7),
   currency: "USDC",
-  "GET /api/charge": 0.05,
-  "POST /api/charge": 0.10,
+  "GET /api/charge": Money.parse("0.05", "USDC", 7),
+  "POST /api/charge": Money.parse("0.10", "USDC", 7),
 });
 
 // Metered pricing — charge by unit quantity

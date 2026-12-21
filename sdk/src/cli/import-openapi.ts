@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { Money } from "../money.js";
+import type { SerializedMoney } from "../money.js";
 
 interface OpenAPISpec {
   openapi?: string;
@@ -12,13 +14,13 @@ interface Operation {
   summary?: string;
   description?: string;
   operationId?: string;
-  "x-syncro-price"?: number;
+  "x-syncro-price"?: string;
 }
 
 interface CliArgs {
   specPath: string;
   output?: string;
-  defaultPrice?: number;
+  defaultPrice?: string;
 }
 
 function parseArgs(argv: string[]): CliArgs {
@@ -37,7 +39,7 @@ function parseArgs(argv: string[]): CliArgs {
   }
 
   let output: string | undefined;
-  let defaultPrice = 0.01;
+  let defaultPrice = "0.01";
 
   for (let i = 1; i < args.length; i++) {
     const arg = args[i];
@@ -46,12 +48,19 @@ function parseArgs(argv: string[]): CliArgs {
       i++;
     } else if (arg === "--default-price") {
       const priceStr = args[i + 1];
-      if (priceStr) {
-        defaultPrice = parseFloat(priceStr);
-        if (isNaN(defaultPrice) || defaultPrice < 0) {
-          console.error("Error: --default-price must be a positive number");
-          process.exit(1);
-        }
+      if (!priceStr) {
+        console.error("Error: --default-price requires an exact decimal amount");
+        process.exit(1);
+      }
+      try {
+        defaultPrice = Money.parse(priceStr, "USDC", 7).format();
+      } catch (error) {
+        console.error(`Error: --default-price must be an exact decimal amount: ${error instanceof Error ? error.message : String(error)}`);
+        process.exit(1);
+      }
+      if (Money.parse(defaultPrice, "USDC", 7).minorUnits < 0n) {
+        console.error("Error: --default-price must not be negative");
+        process.exit(1);
       }
       i++;
     }
@@ -71,7 +80,7 @@ Arguments:
 
 Options:
   -o, --output <file>      Output file path (default: pricing.json)
-  --default-price <num>    Default price per operation (default: 0.01)
+  --default-price <amount> Default decimal price per operation (default: 0.01)
   -h, --help              Show this help message
 
 Examples:
@@ -80,14 +89,14 @@ Examples:
   syncro-import-openapi spec.yaml --default-price 0.05
 
 Vendor Extensions:
-  x-syncro-price          Set custom price for specific operation
+  x-syncro-price          Set exact decimal-string price for specific operation
   
 Example OpenAPI with vendor extension:
   paths:
     /users:
       get:
         summary: List users
-        x-syncro-price: 0.02
+        x-syncro-price: "0.02"
 `);
 }
 
@@ -111,13 +120,14 @@ function loadSpec(filePath: string): OpenAPISpec {
   }
 }
 
-function generatePricingConfig(spec: OpenAPISpec, defaultPrice: number): Record<string, any> {
-  const routes: Record<string, number | { price: number; description?: string }> = {};
+function generatePricingConfig(spec: OpenAPISpec, defaultPrice: string): Record<string, unknown> {
+  const defaultMoney = Money.parse(defaultPrice, "USDC", 7);
+  const routes: Record<string, SerializedMoney | { price: SerializedMoney; description?: string }> = {};
   
   if (!spec.paths) {
     console.warn("Warning: No paths found in OpenAPI spec");
     return {
-      defaultPrice,
+      defaultPrice: defaultMoney.toJSON(),
       currency: "USDC",
       routes: {}
     };
@@ -137,23 +147,43 @@ function generatePricingConfig(spec: OpenAPISpec, defaultPrice: number): Record<
       const routeKey = `${method.toUpperCase()} ${path}`;
       
       // Check for x-syncro-price vendor extension
-      const customPrice = operation["x-syncro-price"];
-      if (typeof customPrice === "number" && customPrice >= 0) {
+      const customPrice: unknown = operation["x-syncro-price"];
+      if (customPrice !== undefined && typeof customPrice !== "string" && typeof customPrice !== "number") {
+        console.error(`Error: x-syncro-price for ${routeKey} must be a decimal string`);
+        process.exit(1);
+      }
+      if (typeof customPrice === "number") {
+        console.error(`Error: x-syncro-price for ${routeKey} must be a decimal string, not a number`);
+        process.exit(1);
+      }
+      if (typeof customPrice === "string") {
+        let price: Money;
+        try {
+          price = Money.parse(customPrice, "USDC", 7);
+        } catch (error) {
+          console.error(`Error: invalid x-syncro-price for ${routeKey}: ${error instanceof Error ? error.message : String(error)}`);
+          process.exit(1);
+        }
+        if (price.minorUnits < 0n) {
+          console.error(`Error: x-syncro-price for ${routeKey} must not be negative`);
+          process.exit(1);
+        }
         customPriceCount++;
+        const description = operation.summary || operation.description;
         routes[routeKey] = {
-          price: customPrice,
-          description: operation.summary || operation.description || undefined
+          price: price.toJSON(),
+          ...(description ? { description } : {}),
         };
       } else {
         // Use default price
         const description = operation.summary || operation.description;
         if (description) {
           routes[routeKey] = {
-            price: defaultPrice,
+            price: defaultMoney.toJSON(),
             description
           };
         } else {
-          routes[routeKey] = defaultPrice;
+          routes[routeKey] = defaultMoney.toJSON();
         }
       }
     }
@@ -165,7 +195,7 @@ function generatePricingConfig(spec: OpenAPISpec, defaultPrice: number): Record<
   }
 
   return {
-    defaultPrice,
+    defaultPrice: defaultMoney.toJSON(),
     currency: "USDC",
     routes
   };
@@ -185,7 +215,7 @@ function main(): void {
   }
   console.log(`✓ Detected OpenAPI/Swagger version: ${version}`);
   
-  const pricingConfig = generatePricingConfig(spec, args.defaultPrice || 0.01);
+  const pricingConfig = generatePricingConfig(spec, args.defaultPrice ?? "0.01");
   
   const outputPath = args.output || "pricing.json";
   const absoluteOutputPath = resolve(outputPath);

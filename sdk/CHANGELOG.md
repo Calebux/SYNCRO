@@ -10,6 +10,14 @@ Each release notes the minimum compatible backend version (`synchro`). If your b
 
 _Changes staged for the next release._
 
+### Breaking — exact money types
+
+- Added the immutable `Money` value type, represented by bigint minor units, an asset code, and decimal precision.
+- Replaced numeric SDK amounts in receipts, webhook payloads, route pricing, independent receipts, Merkle settlements, and channel balances with `Money`. Public pricing and channel amount inputs now reject numbers.
+- Money serializes as `{ minorUnits: string, assetCode: string, decimals: number }`; receipt signatures and Merkle commitments include this exact representation. Existing numeric receipt signatures and Merkle roots must be regenerated.
+- This SDK format requires a gateway that emits serialized Money receipts; older gateways that sign numeric receipt amounts are incompatible.
+- OpenAPI pricing extensions now require decimal strings. Channel money uses the channel token identifier as its asset code and seven decimal places.
+
 ---
 
 ## [3.0.0] — 2026-08-26

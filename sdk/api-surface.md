@@ -8,6 +8,12 @@
 
 SyncroError
   constructor(problem: ProblemDetails | string, options?: { code?: string; retryable?: boolean })
+Money
+  constructor(minorUnits: bigint, assetCode: string, decimals: number)
+  static parse(value: string, assetCode: string, decimals: number): Money
+  format(): string
+  add(other: Money): Money
+  compare(other: Money): -1 | 0 | 1
 
 ValidationError   — code: `SYNCRO_VALIDATION`, retryable: false
 AuthError        — code: `SYNCRO_AUTH`, retryable: false
@@ -34,10 +40,17 @@ parseSyncroMemo(memo: string): ParsedSyncroMemo | null
 validateSyncroMemo(memo: string, operation: SyncroMemoOperation, subscriptionId: string): boolean
 verifyTransactionMemo(receipt: StellarTransactionReceipt, operation: SyncroMemoOperation, subscriptionId: string): boolean
 hashSubscriptionId(subscriptionId: string): string
+resolveMemoOperationFromSubscriptionAction(action: string): SyncroMemoOperation | null
+resolveMemoOperationFromMethod(method: string): SyncroMemoOperation | null
 buildContractInvoke<T extends keyof GeneratedContractMap>(contract: T, method: string, params: ...): BuiltTransaction
-pricing(input: PricingDeclarationInput | Record<string, any>): RoutePricing
+pricing(input: PricingDeclarationInput): RoutePricing
 metered(options: MeteredOptions): RoutePricing
 hostedGateway(config: HostedGatewayConfig): RoutePricing
+hashLeaf(receipt: Receipt): string
+buildReceiptTree(receipts: Receipt[]): { root: string; tree: ... }
+generateProof(receipt: Receipt, tree: ...): MerkleProof | null
+verifyInclusion(receipt: Receipt, proof: MerkleProof, expectedRoot: string): boolean
+buildSettlementRecord(channelId: string, receipts: Receipt[], settledAt?: number): SettlementRecord
 
 ### CONSTANTS
 
@@ -48,6 +61,9 @@ CHANNEL_SCOPE: symbol
 ### TYPES (exported for consumer use)
 
 RetryOptions
+Money
+SerializedMoney
+MoneyInput
 StellarWallet
 StellarKeypair
 PaidReceipt
@@ -70,6 +86,7 @@ ContractInvokeParams<TArgs>
 BuiltTransaction
 RoutePricingRule
 PricingDeclarationInput
+PricingRuleInput
 PricingDeclaration
 RoutePricing
 SyncroReceipt
@@ -91,15 +108,19 @@ CloseResult
 EnsureFundedResult
 InitiateCloseInput
 OpenChannelInput
+Receipt
+MerkleSibling
+MerkleProof
+SettlementRecord
 
 ### CHANNELS
 
 ChannelClient
   constructor(options: ChannelClientOptions)
   open(input: OpenChannelInput): Promise<ChannelView>
-  topUp(channelId: bigint, amount: bigint): Promise<ChannelView>
+  topUp(channelId: bigint, amount: Money): Promise<ChannelView>
   getBalance(channelId: bigint): Promise<ChannelBalance>
-  getBurnRate(channelId: bigint): Promise<bigint | null>
+  getBurnRate(channelId: bigint): Promise<Money | null>
   ensureFunded(channelId: bigint): Promise<EnsureFundedResult>
   initiateClose(input: InitiateCloseInput): Promise<CloseResult>
   finalize(channelId: bigint, expectedSequence: bigint): Promise<ChannelView>

@@ -2,9 +2,11 @@ import * as crypto from 'node:crypto';
 import {
   SYNCRO_WEBHOOK_HEADERS,
   parseWebhookHeaders,
+  parseVerifiedWebhookEvent,
   verifyWebhookSignature,
   type SyncroWebhookEvent,
 } from '../src/webhooks.js';
+import { Money } from "../src/money.js";
 
 describe('webhooks', () => {
   const secret = 'whsec_test_secret';
@@ -16,7 +18,7 @@ describe('webhooks', () => {
       subscription_id: 'sub_1',
       subscription_name: 'Netflix',
       renewed_at: '2026-06-28T00:00:00.000Z',
-      amount: 15.99,
+      amount: new Money(1599n, "USD", 2),
       currency: 'USD',
     },
   });
@@ -49,9 +51,13 @@ describe('webhooks', () => {
   });
 
   it('supports discriminated union event typing', () => {
-    const event = JSON.parse(payload) as SyncroWebhookEvent;
+    const event = parseVerifiedWebhookEvent(payload, {
+      [SYNCRO_WEBHOOK_HEADERS.signature]: signature,
+    }, secret) as SyncroWebhookEvent;
     if (event.type === 'subscription.renewed') {
       expect(event.data.subscription_name).toBe('Netflix');
+      expect(event.data.amount).toBeInstanceOf(Money);
+      expect(event.data.amount.format()).toBe("15.99");
     } else {
       throw new Error('Expected subscription.renewed event');
     }

@@ -20,7 +20,7 @@
       "post": {
         "summary": "Create a pet",
         "operationId": "createPet",
-        "x-syncro-price": 0.05,
+        "x-syncro-price": "0.05",
         "description": "Add a new pet to the store",
         "responses": {
           "201": {
@@ -55,7 +55,7 @@
       "put": {
         "summary": "Update a pet",
         "operationId": "updatePet",
-        "x-syncro-price": 0.03,
+        "x-syncro-price": "0.03",
         "parameters": [
           {
             "name": "petId",
