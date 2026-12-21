@@ -596,12 +596,16 @@ impl PaymentChannelContract {
         Ok(())
     }
 
-    /// Add more funds to an open channel (depositor side only).
+    /// Add funds to an open channel from any authorized funder.
+    ///
+    /// Top-ups are credited to `balance_a`, so any remaining balance is paid
+    /// to the depositor on close. A sponsor does not acquire a separate claim
+    /// to its contribution. The `toppedup` event records the funder address.
     pub fn top_up(
         env: Env,
         channel_id: u64,
         amount: i128,
-        depositor: Address,
+        funder: Address,
     ) -> Result<(), Error> {
         let mut channel: PaymentChannel = syncro_common::ttl::persistent_get(&env, &DataKey::Channel(channel_id))
             .ok_or(Error::ChannelNotFound)?;
@@ -613,10 +617,7 @@ impl PaymentChannelContract {
             return Err(Error::InvalidAmount);
         }
 
-        depositor.require_auth();
-        if depositor != channel.depositor {
-            return Err(Error::Unauthorized);
-        }
+        funder.require_auth();
 
         let token_addr = channel.token.clone();
 
@@ -626,12 +627,12 @@ impl PaymentChannelContract {
 
         env.events().publish(
             (symbol_short!("channel"), symbol_short!("toppedup")),
-            (channel_id, amount),
+            (channel_id, amount, funder.clone()),
         );
 
         // ── INTERACTIONS ─────────────────────────────────────────────────────
         let token_client = token::Client::new(&env, &token_addr);
-        token_client.transfer(&depositor, &env.current_contract_address(), &amount);
+        token_client.transfer(&funder, &env.current_contract_address(), &amount);
 
         Ok(())
     }
