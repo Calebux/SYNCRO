@@ -1,4 +1,5 @@
 import logger from '../../config/logger';
+import { computeAssetAmount } from '../../v3/pricing';
 
 /**
  * Model a unit as a named quantity with an integer representation.
@@ -243,6 +244,12 @@ export const meteredRouteRegistry = new MeteredRouteRegistry();
 export interface QuantityExtractionResult {
   quantity: number;
   actualPrice: number;
+  /** Exact integer base units (stroops for 7-decimal Stellar assets). */
+  amountBaseUnits: string;
+  /** Exact decimal string representation without cent rounding. */
+  actualPriceDecimal: string;
+  /** Decimal precision used for `amountBaseUnits`. */
+  assetDecimals: number;
   extractedSuccessfully: boolean;
   reason?: string;
 }
@@ -261,9 +268,13 @@ export async function extractQuantityAndCalculatePrice(
     logger.warn(
       `[MeteringExtractor] Extraction fallback triggered for route ${config.path} (unit: ${config.unitName}): ${reason}. Charging reservation bound of ${config.reservationBound} units.`
     );
+    const computed = computeAssetAmount(config.reservationBound, config.unitPrice, config.settlementAsset);
     return {
       quantity: config.reservationBound,
-      actualPrice: Math.round(config.reservationBound * config.unitPrice * 100) / 100,
+      actualPrice: computed.decimalNumber,
+      amountBaseUnits: computed.baseUnitsString,
+      actualPriceDecimal: computed.decimalString,
+      assetDecimals: computed.decimals,
       extractedSuccessfully: false,
       reason,
     };
@@ -277,10 +288,13 @@ export async function extractQuantityAndCalculatePrice(
       throw new Error(`Extractor returned invalid quantity: ${rawQuantity}`);
     }
     const quantity = Math.round(rawQuantity);
-    const actualPrice = Math.round(quantity * config.unitPrice * 100) / 100;
+    const computed = computeAssetAmount(quantity, config.unitPrice, config.settlementAsset);
     return {
       quantity,
-      actualPrice,
+      actualPrice: computed.decimalNumber,
+      amountBaseUnits: computed.baseUnitsString,
+      actualPriceDecimal: computed.decimalString,
+      assetDecimals: computed.decimals,
       extractedSuccessfully: true,
     };
   } catch (err: any) {
@@ -288,9 +302,13 @@ export async function extractQuantityAndCalculatePrice(
     logger.warn(
       `[MeteringExtractor] Extraction failed for route ${config.path} (unit: ${config.unitName}): ${reason}. Charging reservation bound of ${config.reservationBound} units.`
     );
+    const computed = computeAssetAmount(config.reservationBound, config.unitPrice, config.settlementAsset);
     return {
       quantity: config.reservationBound,
-      actualPrice: Math.round(config.reservationBound * config.unitPrice * 100) / 100,
+      actualPrice: computed.decimalNumber,
+      amountBaseUnits: computed.baseUnitsString,
+      actualPriceDecimal: computed.decimalString,
+      assetDecimals: computed.decimals,
       extractedSuccessfully: false,
       reason,
     };

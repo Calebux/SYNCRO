@@ -1,4 +1,40 @@
 import crypto from 'crypto';
+import { compareDecimalAmounts, decimalToBaseUnits, resolveAssetDecimals } from '@syncro/shared/asset-units';
+
+export interface X402PaymentRequirement {
+  scheme: string;
+  network: string;
+  amount: string;
+  asset: string;
+  payTo: string;
+  maxTimeoutSeconds?: number;
+}
+
+export interface X402PaymentRequiredChallenge {
+  x402Version: 2;
+  accepts: X402PaymentRequirement[];
+  signature: string;
+  error?: string;
+  resource?: {
+    url: string;
+    description?: string;
+    mimeType?: string;
+  };
+}
+
+export interface X402SignedPaymentPayload {
+  x402Version: 2;
+  accepted: X402PaymentRequirement;
+  payload: {
+    signature: string;
+  };
+}
+
+export interface X402SettlementReceipt {
+  success: boolean;
+  transaction?: string;
+  network?: string;
+}
 
 export interface ChallengeDetails {
   challengeId: string;
@@ -168,7 +204,49 @@ export function generatePaymentChallenge(options: {
   return { challenge, headerValue };
 }
 
-function canonicalizeChallenge(value: unknown): string {
+export function generateX402PaymentChallenge(
+  options: {
+    settlementAsset: string;
+    amount: string;
+    network: string;
+    payTo: string;
+    scheme?: string;
+    maxTimeoutSeconds?: number;
+    resource?: {
+      url: string;
+      description?: string;
+      mimeType?: string;
+    };
+  },
+  sign: (message: string) => string,
+): { challenge: X402PaymentRequiredChallenge; headerValue: string } {
+  const requirement: X402PaymentRequirement = {
+    scheme: options.scheme ?? 'exact',
+    network: options.network,
+    amount: options.amount,
+    asset: options.settlementAsset,
+    payTo: options.payTo,
+    maxTimeoutSeconds: options.maxTimeoutSeconds ?? 300,
+  };
+  const unsignedChallenge = {
+    x402Version: 2 as const,
+    accepts: [requirement],
+    ...(options.resource ? { resource: options.resource } : {}),
+  };
+  const canonical = canonicalizeChallenge(unsignedChallenge);
+  const challenge: X402PaymentRequiredChallenge = {
+    ...unsignedChallenge,
+    signature: sign(canonical),
+  };
+  const headerValue = Buffer.from(JSON.stringify(challenge), 'utf8').toString('base64');
+  return { challenge, headerValue };
+}
+
+export function serialiseX402PaymentResponse(receipt: X402SettlementReceipt): string {
+  return Buffer.from(JSON.stringify(receipt), 'utf8').toString('base64');
+}
+
+export function canonicalizeChallenge(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
   if (Array.isArray(value)) return `[${value.map(canonicalizeChallenge).join(',')}]`;
   const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
@@ -401,6 +479,175 @@ export function serialisePaymentProof(proof: PaymentProof): string {
 }
 
 export const serializePaymentProof = serialisePaymentProof;
+
+const X402_SIGNED_PAYLOAD_KEYS = new Set(['x402Version', 'accepted', 'payload']);
+const X402_REQUIREMENT_KEYS = new Set([
+  'scheme',
+  'network',
+  'amount',
+  'asset',
+  'payTo',
+  'maxTimeoutSeconds',
+]);
+
+export function isValidX402SignedPaymentPayload(
+  value: unknown,
+): value is X402SignedPaymentPayload {
+  if (!isPlainObject(value) || exceedsJsonDepth(value)) return false;
+  const keys = Object.keys(value);
+  if (keys.length !== X402_SIGNED_PAYLOAD_KEYS.size) return false;
+  for (const key of keys) {
+    if (!X402_SIGNED_PAYLOAD_KEYS.has(key) || FORBIDDEN_OBJECT_KEYS.has(key)) return false;
+  }
+  if (value.x402Version !== 2) return false;
+  if (!isPlainObject(value.accepted)) return false;
+  const reqKeys = Object.keys(value.accepted);
+  for (const key of reqKeys) {
+    if (!X402_REQUIREMENT_KEYS.has(key) || FORBIDDEN_OBJECT_KEYS.has(key)) return false;
+  }
+  if (
+    !isNonEmptyTrimmedString(value.accepted.scheme) ||
+    !isNonEmptyTrimmedString(value.accepted.network) ||
+    !isPositiveDecimalString(value.accepted.amount) ||
+    !isNonEmptyTrimmedString(value.accepted.asset) ||
+    !isNonEmptyTrimmedString(value.accepted.payTo)
+  ) {
+    return false;
+  }
+  if (Object.prototype.hasOwnProperty.call(value.accepted, 'maxTimeoutSeconds')) {
+    if (
+      typeof value.accepted.maxTimeoutSeconds !== 'number' ||
+      !Number.isFinite(value.accepted.maxTimeoutSeconds) ||
+      value.accepted.maxTimeoutSeconds <= 0 ||
+      Object.is(value.accepted.maxTimeoutSeconds, -0)
+    ) {
+      return false;
+    }
+  }
+  if (!isPlainObject(value.payload)) return false;
+  const payloadKeys = Object.keys(value.payload);
+  if (payloadKeys.length !== 1 || payloadKeys[0] !== 'signature') return false;
+  return isNonEmptyTrimmedString(value.payload.signature);
+}
+
+export function parseX402PaymentSignature(headerValue: string): X402SignedPaymentPayload | null {
+  const parsed = decodeCanonicalBase64Json(headerValue);
+  if (!parsed || !isValidX402SignedPaymentPayload(parsed)) {
+    return null;
+  }
+  return parsed;
+}
+
+export function verifyX402PaymentSignature(
+  payload: X402SignedPaymentPayload,
+  expectedAmountDecimal: string,
+  expectedAsset: string,
+  options?: {
+    nonceStore?: NonceStore;
+    expectedNetwork?: string;
+    expectedPayTo?: string;
+    payerPublicKeyPem?: string;
+  },
+): VerificationResult {
+  if (!isValidX402SignedPaymentPayload(payload)) {
+    return {
+      valid: false,
+      code: 'INVALID_PROOF_STRUCTURE',
+      error: 'Payment payload has invalid x402 structure',
+    };
+  }
+
+  const nStore = options?.nonceStore ?? challengeNonceStore;
+  const sigHash = crypto
+    .createHash('sha256')
+    .update(`${payload.accepted.network}\0${payload.accepted.payTo}\0${payload.payload.signature}`)
+    .digest('hex');
+
+  if (nStore.has(`x402:${sigHash}`)) {
+    return {
+      valid: false,
+      code: 'REPLAYED_PROOF',
+      error: 'Payment signature has already been used',
+    };
+  }
+
+  if (options?.expectedNetwork && payload.accepted.network !== options.expectedNetwork) {
+    return {
+      valid: false,
+      code: 'INVALID_PROOF_STRUCTURE',
+      error: `Payment network ${payload.accepted.network} does not match expected ${options.expectedNetwork}`,
+    };
+  }
+
+  if (options?.expectedPayTo && payload.accepted.payTo !== options.expectedPayTo) {
+    return {
+      valid: false,
+      code: 'INVALID_PROOF_STRUCTURE',
+      error: 'Payment recipient does not match the registered provider payout address',
+    };
+  }
+
+  if (payload.accepted.asset !== expectedAsset) {
+    return {
+      valid: false,
+      code: 'INVALID_PROOF_STRUCTURE',
+      error: `Payment asset ${payload.accepted.asset} does not match expected ${expectedAsset}`,
+    };
+  }
+
+  // Exact comparison prevents rounding-up underpayments (e.g. 0.00000009 < 0.0000001).
+  const decimals = resolveAssetDecimals(expectedAsset);
+  if (compareDecimalAmounts(payload.accepted.amount, expectedAmountDecimal) < 0) {
+    const offeredUnits = decimalToBaseUnits(payload.accepted.amount, decimals);
+    const requiredUnits = decimalToBaseUnits(expectedAmountDecimal, decimals);
+    return {
+      valid: false,
+      code: 'INSUFFICIENT_BALANCE',
+      error: `Payment amount ${payload.accepted.amount} is less than required ${expectedAmountDecimal}`,
+      details: {
+        offeredBaseUnits: offeredUnits.toString(),
+        requiredBaseUnits: requiredUnits.toString(),
+        decimals,
+      },
+    };
+  }
+
+  if (options?.payerPublicKeyPem) {
+    const unsignedPayload = {
+      x402Version: payload.x402Version,
+      accepted: payload.accepted,
+      payload: {},
+    };
+    const canonical = canonicalizeChallenge(unsignedPayload);
+    const sigHex = payload.payload.signature;
+    const isHex = /^(?:[0-9a-fA-F]{2})+$/.test(sigHex);
+    const sigBytes = isHex ? Buffer.from(sigHex, 'hex') : Buffer.from(sigHex, 'base64');
+    try {
+      const ok = crypto.verify(
+        null,
+        Buffer.from(canonical, 'utf8'),
+        crypto.createPublicKey(options.payerPublicKeyPem),
+        sigBytes,
+      );
+      if (!ok) {
+        return {
+          valid: false,
+          code: 'INVALID_SIGNATURE',
+          error: 'Cryptographic signature verification failed for x402 payment payload',
+        };
+      }
+    } catch {
+      return {
+        valid: false,
+        code: 'INVALID_SIGNATURE',
+        error: 'Cryptographic signature verification failed for x402 payment payload',
+      };
+    }
+  }
+
+  nStore.record(`x402:${sigHash}`, payload.accepted.payTo);
+  return { valid: true };
+}
 
 export function verifyPaymentProof(
   proof: PaymentProof,

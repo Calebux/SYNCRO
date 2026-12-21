@@ -1,6 +1,52 @@
+import {
+  baseUnitsToDecimalNumber,
+  baseUnitsToDecimalString,
+  computeAssetAmount,
+  decimalToBaseUnits,
+  multiplyToBaseUnits,
+  resolveAssetDecimals,
+  type ComputedBaseUnitAmount,
+} from '@syncro/shared/asset-units';
+import {
+  DEFAULT_GATEWAY_ASSET_DECIMALS,
+  STELLAR_ASSET_DECIMALS,
+} from '@syncro/shared/gateway-protocol';
+
+export {
+  STELLAR_ASSET_DECIMALS,
+  DEFAULT_GATEWAY_ASSET_DECIMALS,
+  resolveAssetDecimals,
+  decimalToBaseUnits,
+  multiplyToBaseUnits,
+  baseUnitsToDecimalString,
+  baseUnitsToDecimalNumber,
+  computeAssetAmount,
+  type ComputedBaseUnitAmount,
+};
+
 export const ROUTE_UNITS = ['call', 'token', 'byte', 'second'] as const;
 
 export type RouteUnit = (typeof ROUTE_UNITS)[number];
+
+/**
+ * Convert an integer base-unit receipt amount (e.g. stroops) to its exact
+ * decimal string representation using the asset's real decimals (7 for Stellar).
+ */
+export function receiptAmountToDecimal(
+  amountBaseUnits: number | bigint,
+  asset: string = 'XLM:native',
+): string {
+  const decimals = resolveAssetDecimals(asset);
+  const value = typeof amountBaseUnits === 'bigint'
+    ? amountBaseUnits
+    : (() => {
+        if (!Number.isSafeInteger(amountBaseUnits) || amountBaseUnits < 0) {
+          throw new RangeError('amountBaseUnits must be a non-negative safe integer');
+        }
+        return BigInt(amountBaseUnits);
+      })();
+  return baseUnitsToDecimalString(value, decimals);
+}
 
 export function assertPositiveSafeInteger(value: number, name: string): void {
   if (!Number.isSafeInteger(value) || value <= 0) {

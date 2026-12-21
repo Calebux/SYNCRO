@@ -687,7 +687,7 @@ export class InMemoryProviderStore {
  * providers require the mainnet runtime.
  *
  * Pure helper (no Stellar SDK dependency) so it can be unit-tested
- * anywhere; `V3GatewayService.processPaidCall` enforces it at admission.
+ * anywhere; `createGatewayLifecycle()` enforces it at admission.
  */
 export type ProviderNetwork = 'mainnet' | 'testnet' | string | undefined;
 

@@ -5,6 +5,8 @@ import v3GatewayRouter, { meter } from '../src/routes/v3-gateway';
 import { createAgentConsoleRouter } from '../src/routes/v3/agents';
 import { AgentConsoleService, InMemoryAgentConsoleStore } from '../src/v3/agent-console-service';
 import { createSessionChallengeLimiter } from '../src/middleware/rate-limit-factory';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
+import { parsePaymentRequiredHeader, serialisePaymentSignatureHeader } from '../../sdk/src/v3/index';
 
 describe('v3 per-agent rate limiting (Issue #1447)', () => {
   beforeEach(() => {
@@ -79,17 +81,42 @@ describe('v3 per-agent rate limiting (Issue #1447)', () => {
     }).expect(201);
   }
 
-  function paidCall(app: express.Express, providerId: string, agentId: string, stateNonce: number) {
+  async function paidCall(app: express.Express, providerId: string, agentId: string, stateNonce: number) {
+    const payload = {
+      providerId,
+      path: '/echo/task',
+      channelId: `channel-${agentId}`,
+      stateNonce,
+    };
+    const first = await request(app)
+      .post('/api/v3/gateway/paid')
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .send(payload);
+    if (first.status !== 402) {
+      return first;
+    }
+    const challenge = parsePaymentRequiredHeader(
+      first.headers[GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED.toLowerCase()] as string,
+    );
+    const accepted = challenge!.accepts![0]!;
+    const paymentSignature = serialisePaymentSignatureHeader({
+      x402Version: 2,
+      accepted: {
+        scheme: accepted.scheme,
+        network: accepted.network!,
+        amount: accepted.amount!,
+        asset: accepted.asset!,
+        payTo: accepted.payTo!,
+        ...(accepted.maxTimeoutSeconds !== undefined ? { maxTimeoutSeconds: accepted.maxTimeoutSeconds } : {}),
+      },
+      payload: { signature: Buffer.from(`sig_rate_${agentId}_${stateNonce}`).toString('hex') },
+    });
+
     return request(app)
       .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', agentId)
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: `channel-${agentId}`,
-        stateNonce,
-        rateCardVersion: 'rc-v1',
-      });
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .set(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE, paymentSignature)
+      .send(payload);
   }
 
   it('throttles a runaway agent at the per-route burst limit (429) before the cap is exhausted', async () => {
@@ -162,7 +189,7 @@ describe('v3 per-agent rate limiting (Issue #1447)', () => {
     await registerRoute(app, providerId);
     await grant(app, 'agent-c');
 
-    await paidCall(app, providerId, 'agent-c', 1).expect(429);
+    await paidCall(app, providerId, 'agent-c', 1).then((r) => expect(r.status).toBe(429));
 
     const patch = await request(app)
       .patch(`/api/v3/providers/${providerId}/rate-limit`)
@@ -174,7 +201,7 @@ describe('v3 per-agent rate limiting (Issue #1447)', () => {
       burstAllowance: 0,
     });
 
-    await paidCall(app, providerId, 'agent-c', 2).expect(200);
+    await paidCall(app, providerId, 'agent-c', 2).then((r) => expect(r.status).toBe(200));
     expect((global as any).fetch).toHaveBeenCalledTimes(1);
   });
 
@@ -200,7 +227,7 @@ describe('v3 per-agent rate limiting (Issue #1447)', () => {
       .send({ requestsPerInterval: 100 })
       .expect(200);
 
-    await paidCall(app, providerId, 'agent-d', 1).expect(429);
+    await paidCall(app, providerId, 'agent-d', 1).then((r) => expect(r.status).toBe(429));
   });
 });
 

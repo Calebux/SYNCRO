@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
 import { z } from 'zod';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
 import { InMemoryProviderStore } from '../v3/provider-store';
 import { receiptService } from '../v3/receipt-runtime';
 import { ScopeEnforcer } from '../v3/scope-enforcer';
@@ -13,7 +14,7 @@ import { InMemoryMeter } from '../../../packages/metering/src/meter';
 import { DegradedAdmissionController } from '../../../packages/metering/src/degraded-admission';
 import { FileDegradedUsageLog } from '../../../packages/metering/src/degraded-log';
 import { RateLimiter } from '../../../packages/metering/src/rate-limit';
-import { sendGatewayError } from '../errors/gateway-error-response';
+import { createGatewayLifecycle } from '../services/v3/gateway-lifecycle';
 import { authenticateProvider } from '../middleware/provider-auth';
 import { ROUTE_UNITS } from '../v3/pricing';
 
@@ -239,16 +240,6 @@ function requireProviderAuth(req: Request, res: Response, next: NextFunction): v
   next();
 }
 
-const paidCallSchema = z.object({
-  providerId: z.string().uuid(),
-  path: z.string().min(1),
-  upstreamMethod: z.string().min(1).default('POST'),
-  channelId: z.string().min(1),
-  stateNonce: z.number().int().nonnegative(),
-  exchangeRate: z.number().positive().optional().nullable(),
-  body: z.unknown().optional(),
-});
-
 /**
  * FX boundary (#1418). The gateway owns the rate; callers never supply it.
  * Returns the rate plus provenance so the receipt can record which rate was
@@ -376,6 +367,17 @@ const service = new V3GatewayService(
   rateLimiter,
 );
 
+const providerLifecycle = createGatewayLifecycle({
+  providerMode: true,
+  providerStore,
+  scopeEnforcer,
+  receipts: receiptService,
+  upstreamCaller,
+  meter,
+  degradedAdmission,
+  rateLimiter,
+});
+
 const router = Router();
 
 // Provider auth middleware applied to all :providerId routes below.
@@ -424,7 +426,7 @@ router.patch('/providers/:providerId/payout-address', requireProviderAuth, async
       providerId: routeParam(req.params.providerId),
       newAddress: parsed.data.payoutAddress,
       challengeId: parsed.data.challengeId,
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
+      requestedBy: req.header(GATEWAY_PROTOCOL_HEADERS.AGENT_ID) ?? 'unknown',
       coolingOffMs: 86_400_000,
     });
     return res.status(201).json({ data: change });
@@ -445,7 +447,7 @@ router.post('/providers/:providerId/payout-change', requireProviderAuth, async (
       providerId: routeParam(req.params.providerId),
       newAddress: parsed.data.newAddress,
       challengeId: parsed.data.challengeId,
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
+      requestedBy: req.header(GATEWAY_PROTOCOL_HEADERS.AGENT_ID) ?? 'unknown',
       coolingOffMs: parsed.data.coolingOffMs,
     });
     return res.status(201).json({ data: change });
@@ -459,7 +461,7 @@ router.post('/providers/:providerId/payout-change/:changeId/cancel', requireProv
     const change = await service.cancelPendingPayoutChange({
       providerId: routeParam(req.params.providerId),
       changeId: routeParam(req.params.changeId),
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
+      requestedBy: req.header(GATEWAY_PROTOCOL_HEADERS.AGENT_ID) ?? 'unknown',
     });
     return res.json({ data: change });
   } catch (error) {
@@ -653,51 +655,18 @@ router.post('/providers/:providerId/routes/dry-run', requireProviderAuth, (req: 
   }
 });
 
-// ── Gateway paid call (agent auth, not provider auth) ──────────────
+// ── Gateway paid call (unified lifecycle pipeline — ADR-020, #1983/#1984) ──
 
-router.post('/gateway/paid', async (req: Request, res: Response) => {
-  const parsed = paidCallSchema.safeParse(req.body);
-  if (!parsed.success) {
-    return res.status(400).json({ error: parsed.error.flatten() });
-  }
-
-  const agentId = req.header('x-syncro-agent-id');
-  if (!agentId) {
-    return res.status(401).json({ error: 'missing x-syncro-agent-id' });
-  }
-
-  try {
-    const result = await service.processPaidCall({
-      providerId: parsed.data.providerId,
-      method: parsed.data.upstreamMethod,
-      path: parsed.data.path,
-      body: parsed.data.body,
-      query: req.query as Record<string, unknown>,
-      agentId,
-      exchangeRate: parsed.data.exchangeRate,
-      channelId: parsed.data.channelId,
-      stateNonce: parsed.data.stateNonce,
-    });
-
-    const receiptUrl = `/api/v3/receipts/${result.receipt.receiptId}`;
-    if (result.inlineReceiptHeader) {
-      res.setHeader('X-SYNCRO-RECEIPT', result.inlineReceiptHeader);
-    }
-    res.setHeader('X-SYNCRO-RECEIPT-URL', receiptUrl);
-    // The call was served while the counter store was down: tell the agent so
-    // it can decide whether to keep going on a meter it cannot see (#1444).
-    if (result.meterDegraded) {
-      res.setHeader('X-Meter-Degraded', '1');
-    }
-    return res.status(result.upstream.status).json(result.upstream.body);
-  } catch (error) {
-    // Everything that reaches here is classified against the shared gateway
-    // taxonomy (#1617): the client gets a stable `code`/status and the
-    // taxonomy's public message, while the internal `message` is logged with
-    // the request id and never echoed back.
-    return sendGatewayError(res, error);
-  }
-});
+router.post(
+  '/gateway/paid',
+  providerLifecycle.resolveIdentity,
+  providerLifecycle.resolveRouteAndPrice,
+  providerLifecycle.checkScope,
+  providerLifecycle.checkCap,
+  providerLifecycle.verifyPayment,
+  providerLifecycle.reserveMeter,
+  providerLifecycle.proxyAndCommit(),
+);
 
 router.post('/registry/grants', (req: Request, res: Response) => {
   if (process.env.ENABLE_TESTNET_ACTIONS !== 'true') {
@@ -745,4 +714,5 @@ export {
   rateLimiter,
   meter,
   providerStore,
+  providerLifecycle,
 };

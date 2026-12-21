@@ -1,3 +1,4 @@
+import { GATEWAY_PROTOCOL_HEADERS } from "@syncro/shared/gateway-protocol";
 import {
   type GatewayErrorCode,
   GatewaySdkError,
@@ -21,7 +22,7 @@ interface GatewayErrorPayload {
 }
 
 function parseRetryAfterMs(headers: Headers): number | undefined {
-  const retryAfter = headers.get("retry-after");
+  const retryAfter = headers.get(GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER);
   if (!retryAfter) return undefined;
   const asNumber = Number(retryAfter);
   if (Number.isFinite(asNumber)) return asNumber * 1000;
@@ -85,7 +86,7 @@ export class GatewayClient {
         for (const [name, value] of Object.entries(this.baseHeaders)) {
           headers.set(name, value);
         }
-        headers.set("idempotency-key", idempotencyKey);
+        headers.set(GATEWAY_PROTOCOL_HEADERS.IDEMPOTENCY_KEY, idempotencyKey);
 
         const response = await this.fetchImpl(input, {
           ...init,

@@ -67,12 +67,41 @@ Routes require a verified payout address before registration succeeds.
 
 ## 5. Make a test paid call
 
+All paid calls flow through the unified backend gateway pipeline (`backend/src/services/v3/gateway-lifecycle.ts`, see [ADR-020](./adr/ADR-020-unified-v3-gateway-pipeline.md)). Unpaid requests receive HTTP `402` with a signed `PAYMENT-REQUIRED` header (x402 v2); retry with `PAYMENT-SIGNATURE` to receive `200`, `PAYMENT-RESPONSE`, and the `X-SYNCRO-RECEIPT` / `X-SYNCRO-RECEIPT-URL` extension headers.
+
+```ts
+import { createPaidFetch } from "@syncro/sdk/v3";
+
+const paidFetch = createPaidFetch({
+  spendingKey: process.env.AGENT_ED25519_PRIVATE_KEY_PEM!,
+  gatewayPublicKey: process.env.GATEWAY_PUBLIC_KEY_PEM!,
+});
+
+const res = await paidFetch("https://api-testnet.syncro.app/api/v3/gateway/paid", {
+  method: "POST",
+  headers: {
+    "content-type": "application/json",
+    "x-syncro-agent-id": "agent-test-1",
+  },
+  body: JSON.stringify({
+    providerId: "<PROVIDER_ID>",
+    path: "/v1/chat",
+    upstreamMethod: "POST",
+    channelId: "chan-test-1",
+    stateNonce: 1,
+  }),
+});
+
+console.log(res.receipt); // parsed from PAYMENT-RESPONSE
+```
+
+For manual inspection of the initial `402` challenge:
+
 ```bash
-# Illustrative consumer call through the gateway.
-curl -X POST https://api-testnet.syncro.app/api/v3/gateway/paid \
+curl -i -X POST https://api-testnet.syncro.app/api/v3/gateway/paid \
   -H 'content-type: application/json' \
   -H 'x-syncro-agent-id: agent-test-1' \
-  -d '{"providerId":"<PROVIDER_ID>","path":"/v1/chat","upstreamMethod":"POST","channelId":"chan-test-1","stateNonce":1,"rateCardVersion":"v1"}'
+  -d '{"providerId":"<PROVIDER_ID>","path":"/v1/chat","upstreamMethod":"POST","channelId":"chan-test-1","stateNonce":1}'
 ```
 
 ## 6. See revenue and receive the payout

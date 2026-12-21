@@ -46,4 +46,4 @@ jobs:
         env:
           FUZZ_MODE: ${{ github.event_name == 'schedule' && 'nightly' || github.event.inputs.fuzz_mode || 'short' }}
           FC_SEED: ${{ github.event_name == 'schedule' && 'random' || '20261122' }}
-        run: node --experimental-strip-types scripts/run-header-fuzz.mjs
+        run: node --experimental-strip-types --import ./scripts/register-shared-loader.mjs scripts/run-header-fuzz.mjs

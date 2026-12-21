@@ -4,6 +4,8 @@ import { Keypair } from '@stellar/stellar-sdk';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { GATEWAY_PROTOCOL_HEADERS } from '@syncro/shared/gateway-protocol';
+import { parsePaymentRequiredHeader, serialisePaymentSignatureHeader } from '../../sdk/src/v3/index';
 
 /**
  * Issue #1444 — degraded mode when the counter store is unavailable.
@@ -126,25 +128,51 @@ describe('v3 gateway degraded mode (#1444)', () => {
     return { providerId, agentId };
   }
 
-  function paid(agentId: string, providerId: string) {
+  let callCounter = 0;
+  async function paid(agentId: string, providerId: string) {
+    callCounter += 1;
+    const payload = {
+      providerId,
+      path: '/echo/task',
+      channelId: `ch-${seq}`,
+      stateNonce: callCounter,
+    };
+    const challengeRes = await request(app)
+      .post('/api/v3/gateway/paid')
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .send(payload)
+      .expect(402);
+    const challenge = parsePaymentRequiredHeader(
+      challengeRes.headers[GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED.toLowerCase()] as string,
+    );
+    const accepted = challenge!.accepts![0]!;
+    const paymentSignature = serialisePaymentSignatureHeader({
+      x402Version: 2,
+      accepted: {
+        scheme: accepted.scheme,
+        network: accepted.network!,
+        amount: accepted.amount!,
+        asset: accepted.asset!,
+        payTo: accepted.payTo!,
+        ...(accepted.maxTimeoutSeconds !== undefined ? { maxTimeoutSeconds: accepted.maxTimeoutSeconds } : {}),
+      },
+      payload: { signature: Buffer.from(`sig_degraded_${callCounter}`).toString('hex') },
+    });
+
     return request(app)
       .post('/api/v3/gateway/paid')
-      .set('x-syncro-agent-id', agentId)
-      .send({
-        providerId,
-        path: '/echo/task',
-        channelId: `ch-${seq}`,
-        stateNonce: seq,
-        rateCardVersion: 'rc-v1',
-      });
+      .set(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, agentId)
+      .set(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE, paymentSignature)
+      .send(payload);
   }
 
   it('serves fail-open during an outage, flags the response, and writes the call to the durable log', async () => {
     const { providerId, agentId } = await onboard(2);
     setStore(false);
 
-    const res = await paid(agentId, providerId).expect(200);
-    expect(res.headers['x-meter-degraded']).toBe('1');
+    const res = await paid(agentId, providerId);
+    expect(res.status).toBe(200);
+    expect(res.headers[GATEWAY_PROTOCOL_HEADERS.METER_DEGRADED.toLowerCase()]).toBe('1');
 
     const records = logRecordsFor(providerId);
     expect(records).toHaveLength(1);
@@ -169,10 +197,11 @@ describe('v3 gateway degraded mode (#1444)', () => {
     const { providerId, agentId } = await onboard(2, { exposureCeiling: 4 });
     setStore(false);
 
-    await paid(agentId, providerId).expect(200);
-    await paid(agentId, providerId).expect(200);
+    await paid(agentId, providerId).then((r) => expect(r.status).toBe(200));
+    await paid(agentId, providerId).then((r) => expect(r.status).toBe(200));
 
-    const refused = await paid(agentId, providerId).expect(503);
+    const refused = await paid(agentId, providerId);
+    expect(refused.status).toBe(503);
     expect(refused.headers['retry-after']).toBe('10');
     expect(refused.body).toMatchObject({
       code: 'GATEWAY_METER_DEGRADED',
@@ -191,10 +220,11 @@ describe('v3 gateway degraded mode (#1444)', () => {
     const { providerId, agentId } = await onboard(40, { failMode: 'fail_closed' });
     setStore(false);
 
-    const refused = await paid(agentId, providerId).expect(503);
+    const refused = await paid(agentId, providerId);
+    expect(refused.status).toBe(503);
     expect(refused.body).toMatchObject({
       code: 'GATEWAY_METER_DEGRADED',
-      reason: 'fail_closed',
+      details: { reason: 'fail_closed' },
     });
     expect(refused.headers['retry-after']).toBe('10');
     expect((global.fetch as jest.Mock).mock.calls).toHaveLength(0);
@@ -210,26 +240,28 @@ describe('v3 gateway degraded mode (#1444)', () => {
     setStore(false);
 
     (global.fetch as jest.Mock).mockRejectedValueOnce(new Error('upstream down'));
-    const failed = await paid(agentId, providerId).expect(400);
-    expect(failed.body.error).toBe('upstream down');
+    const failed = await paid(agentId, providerId);
+    expect(failed.status).toBe(503);
     expect(logRecordsFor(providerId)).toHaveLength(0);
 
     // The headroom came back, so the ceiling still has room for one call.
-    await paid(agentId, providerId).expect(200);
+    await paid(agentId, providerId).then((r) => expect(r.status).toBe(200));
     expect(logRecordsFor(providerId)).toHaveLength(1);
 
-    await paid(agentId, providerId).expect(503);
+    await paid(agentId, providerId).then((r) => expect(r.status).toBe(503));
     expect(logRecordsFor(providerId)).toHaveLength(1);
   });
 
   it('recovers on the next call once the counter store is back', async () => {
     const { providerId, agentId } = await onboard(2);
     setStore(false);
-    const degraded = await paid(agentId, providerId).expect(200);
+    const degraded = await paid(agentId, providerId);
+    expect(degraded.status).toBe(200);
     expect(degraded.headers['x-meter-degraded']).toBe('1');
 
     setStore(true);
-    const recovered = await paid(agentId, providerId).expect(200);
+    const recovered = await paid(agentId, providerId);
+    expect(recovered.status).toBe(200);
     expect(recovered.headers['x-meter-degraded']).toBeUndefined();
 
     const snapshot = await request(app).get('/api/v3/gateway/degraded').expect(200);
@@ -248,14 +280,15 @@ describe('v3 gateway degraded mode (#1444)', () => {
     expect(patched.body.data).toMatchObject({ failMode: 'fail_closed', exposureCeiling: 100 });
 
     setStore(false);
-    const refused = await paid(agentId, providerId).expect(503);
-    expect(refused.body.reason).toBe('fail_closed');
+    const refused = await paid(agentId, providerId);
+    expect(refused.status).toBe(503);
+    expect(refused.body.details?.reason).toBe('fail_closed');
 
     await request(app)
       .patch(`/api/v3/providers/${providerId}/degraded-mode-policy`)
       .send({ failMode: 'fail_open' })
       .expect(200);
-    await paid(agentId, providerId).expect(200);
+    await paid(agentId, providerId).then((r) => expect(r.status).toBe(200));
 
     await request(app)
       .patch(`/api/v3/providers/${providerId}/degraded-mode-policy`)

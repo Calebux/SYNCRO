@@ -20,11 +20,23 @@ import { fileURLToPath } from 'node:url';
 
 import {
   generatePaymentChallenge,
+  generateX402PaymentChallenge,
   parsePaymentChallenge,
   parsePaymentProof,
+  parseX402PaymentSignature,
   serialisePaymentProof,
+  serialiseX402PaymentResponse,
   verifyPaymentProof,
+  verifyX402PaymentSignature,
 } from '../backend/src/services/v3/payment-challenge-service.ts';
+
+import {
+  computeAssetAmount,
+  baseUnitsToDecimalString,
+  decimalToBaseUnits,
+} from '../shared/src/logic/asset-units.ts';
+
+import { GATEWAY_PROTOCOL_HEADERS } from '../shared/src/types/gateway-protocol.ts';
 
 import {
   createPaidFetch,
@@ -62,7 +74,18 @@ const gatewayTaxonomy = JSON.parse(gatewayTaxonomyRaw);
 
 console.log('[Contract #1872] Verifying consumer-driven contracts between @syncro/sdk and v3 Gateway...');
 
-// 1. Source-level header contract verification across SDK and Gateway modules
+// 1. Source-level header contract verification across shared constants, SDK, and Gateway modules
+assert.equal(GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED, contract.headers.paymentRequired);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE, contract.headers.paymentSignature);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE, contract.headers.paymentResponse);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT, contract.headers.inlineReceipt);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.RECEIPT_URL, contract.headers.receiptUrl);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.METER_DEGRADED, contract.headers.meterDegraded);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER, contract.headers.retryAfter);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.IDEMPOTENCY_KEY, contract.headers.idempotencyKey);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.AGENT_ID, contract.headers.agentId);
+assert.equal(GATEWAY_PROTOCOL_HEADERS.PROVIDER_PAYMENT_PROOF, contract.headers.providerPaymentProof);
+
 const sdkPaidFetchSrc = fs.readFileSync(path.join(repoRoot, 'sdk/src/v3/paid-fetch.ts'), 'utf8');
 const sdkGatewayClientSrc = fs.readFileSync(path.join(repoRoot, 'sdk/src/v3/gateway-client.ts'), 'utf8');
 const gwLifecycleSrc = fs.readFileSync(path.join(repoRoot, 'backend/src/services/v3/gateway-lifecycle.ts'), 'utf8');
@@ -70,70 +93,81 @@ const gwRouteV3Src = fs.readFileSync(path.join(repoRoot, 'backend/src/routes/v3/
 const gwPaidRouteSrc = fs.readFileSync(path.join(repoRoot, 'backend/src/routes/v3-gateway.ts'), 'utf8');
 const gwErrorResponseSrc = fs.readFileSync(path.join(repoRoot, 'backend/src/errors/gateway-error-response.ts'), 'utf8');
 
-const headerAssertions = [
+const sharedHeaderUsageAssertions = [
   {
-    header: contract.headers.paymentRequired,
-    consumerFile: 'sdk/src/v3/paid-fetch.ts',
-    consumerSrc: sdkPaidFetchSrc,
-    providerFiles: [
-      ['backend/src/services/v3/gateway-lifecycle.ts', gwLifecycleSrc],
-      ['backend/src/routes/v3/gateway.ts', gwRouteV3Src],
-    ],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED',
+    file: 'sdk/src/v3/paid-fetch.ts',
+    src: sdkPaidFetchSrc,
   },
   {
-    header: contract.headers.paymentSignature,
-    consumerFile: 'sdk/src/v3/paid-fetch.ts',
-    consumerSrc: sdkPaidFetchSrc,
-    providerFiles: [['backend/src/services/v3/gateway-lifecycle.ts', gwLifecycleSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE',
+    file: 'sdk/src/v3/paid-fetch.ts',
+    src: sdkPaidFetchSrc,
   },
   {
-    header: contract.headers.paymentResponse,
-    consumerFile: 'sdk/src/v3/paid-fetch.ts',
-    consumerSrc: sdkPaidFetchSrc,
-    providerFiles: [['backend/src/services/v3/gateway-lifecycle.ts', gwLifecycleSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE',
+    file: 'sdk/src/v3/paid-fetch.ts',
+    src: sdkPaidFetchSrc,
   },
   {
-    header: contract.headers.retryAfter,
-    consumerFile: 'sdk/src/v3/gateway-client.ts',
-    consumerSrc: sdkGatewayClientSrc,
-    providerFiles: [['backend/src/errors/gateway-error-response.ts', gwErrorResponseSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER',
+    file: 'sdk/src/v3/gateway-client.ts',
+    src: sdkGatewayClientSrc,
   },
   {
-    header: contract.headers.inlineReceipt,
-    consumerFile: 'backend/src/routes/v3-gateway.ts',
-    consumerSrc: gwPaidRouteSrc,
-    providerFiles: [['backend/src/routes/v3-gateway.ts', gwPaidRouteSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED',
+    file: 'backend/src/routes/v3/gateway.ts',
+    src: gwRouteV3Src,
   },
   {
-    header: contract.headers.receiptUrl,
-    consumerFile: 'backend/src/routes/v3-gateway.ts',
-    consumerSrc: gwPaidRouteSrc,
-    providerFiles: [['backend/src/routes/v3-gateway.ts', gwPaidRouteSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
   },
   {
-    header: contract.headers.meterDegraded,
-    consumerFile: 'backend/src/routes/v3-gateway.ts',
-    consumerSrc: gwPaidRouteSrc,
-    providerFiles: [['backend/src/routes/v3-gateway.ts', gwPaidRouteSrc]],
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
+  },
+  {
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
+  },
+  {
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.INLINE_RECEIPT',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
+  },
+  {
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.RECEIPT_URL',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
+  },
+  {
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.METER_DEGRADED',
+    file: 'backend/src/services/v3/gateway-lifecycle.ts',
+    src: gwLifecycleSrc,
+  },
+  {
+    symbol: 'GATEWAY_PROTOCOL_HEADERS.RETRY_AFTER',
+    file: 'backend/src/errors/gateway-error-response.ts',
+    src: gwErrorResponseSrc,
+  },
+  {
+    symbol: 'providerLifecycle.verifyPayment',
+    file: 'backend/src/routes/v3-gateway.ts',
+    src: gwPaidRouteSrc,
   },
 ];
 
-for (const check of headerAssertions) {
-  if (!check.consumerSrc.toLowerCase().includes(check.header.toLowerCase())) {
+for (const check of sharedHeaderUsageAssertions) {
+  if (!check.src.includes(check.symbol)) {
     throw new SdkGatewayContractMismatchError(
       'headerContract',
-      check.header,
-      `Consumer file ${check.consumerFile} no longer references header "${check.header}".`,
+      check.symbol,
+      `File ${check.file} no longer uses shared constant/middleware "${check.symbol}".`,
     );
-  }
-  for (const [providerFile, providerSrc] of check.providerFiles) {
-    if (!providerSrc.toLowerCase().includes(check.header.toLowerCase())) {
-      throw new SdkGatewayContractMismatchError(
-        'headerContract',
-        check.header,
-        `Provider file ${providerFile} no longer emits or reads header "${check.header}".`,
-      );
-    }
   }
 }
 
@@ -356,3 +390,89 @@ assert.throws(
 );
 
 console.log(`✓ [Contract #1872] Verified all challenge shapes, headers, payment proofs, receipts, and ${contract.errorTaxonomy.length} error taxonomy contracts!`);
+
+// 7. Sub-cent integer base-unit precision (#1982) & real x402 provider flow (#1984)
+const microAsset = 'USDC:GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
+const microAmount = computeAssetAmount(1, 0.0000001, microAsset);
+assert.equal(microAmount.decimals, 7);
+assert.equal(microAmount.baseUnits, 1n);
+assert.equal(microAmount.decimalString, '0.0000001');
+
+const subCentAmount = computeAssetAmount(10, 0.000037, microAsset);
+assert.equal(subCentAmount.baseUnits, 3700n);
+assert.equal(subCentAmount.decimalString, '0.00037');
+assert.equal(baseUnitsToDecimalString(decimalToBaseUnits('0.0049', 7), 7), '0.0049');
+
+const payerKeys = generateKeyPairSync('ed25519');
+const payerPublicKeyPem = payerKeys.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+const { headerValue: microX402Header } = generateX402PaymentChallenge(
+  {
+    settlementAsset: microAsset,
+    amount: microAmount.decimalString,
+    network: 'stellar:testnet',
+    payTo: 'G_PROVIDER_PAYOUT_MICRO',
+    maxTimeoutSeconds: 300,
+  },
+  (canonical) => signEd25519(null, Buffer.from(canonical), gatewayKeys.privateKey).toString('base64'),
+);
+
+let microCalls = 0;
+const microPaidFetch = createPaidFetch({
+  gatewayPublicKey,
+  sign: (payload) => signEd25519(null, Buffer.from(payload), payerKeys.privateKey).toString('hex'),
+  fetchImpl: async (_input, init) => {
+    microCalls++;
+    if (microCalls === 1) {
+      return new Response(
+        JSON.stringify({
+          code: 'GATEWAY_PAYMENT_REQUIRED',
+          message: 'Valid payment authorization is required.',
+          action: 'provide_payment',
+          retryable: false,
+        }),
+        {
+          status: 402,
+          headers: {
+            'content-type': 'application/json',
+            [GATEWAY_PROTOCOL_HEADERS.PAYMENT_REQUIRED]: microX402Header,
+          },
+        },
+      );
+    }
+    const sigHeader = new Headers(init?.headers).get(GATEWAY_PROTOCOL_HEADERS.PAYMENT_SIGNATURE);
+    assert.ok(sigHeader, 'paidFetch must send PAYMENT-SIGNATURE on retry');
+    const parsed = parseX402PaymentSignature(sigHeader);
+    assert.ok(parsed, 'Gateway must parse SDK PAYMENT-SIGNATURE');
+    assert.equal(parsed.accepted.amount, '0.0000001');
+    const verification = verifyX402PaymentSignature(parsed, '0.0000001', microAsset, {
+      expectedNetwork: 'stellar:testnet',
+      expectedPayTo: 'G_PROVIDER_PAYOUT_MICRO',
+      payerPublicKeyPem,
+    });
+    assert.equal(verification.valid, true, `x402 signature verification failed: ${verification.error}`);
+
+    const responseHeader = serialiseX402PaymentResponse({
+      success: true,
+      transaction: 'rcpt_micro_001',
+      network: 'stellar:testnet',
+    });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: {
+        'content-type': 'application/json',
+        [GATEWAY_PROTOCOL_HEADERS.PAYMENT_RESPONSE]: responseHeader,
+      },
+    });
+  },
+});
+
+const microPaidRes = await microPaidFetch('https://gateway.syncro.test/api/v3/gateway/paid', {
+  method: 'POST',
+});
+assert.equal(microPaidRes.status, 200);
+assert.deepEqual(microPaidRes.receipt, {
+  success: true,
+  transaction: 'rcpt_micro_001',
+  network: 'stellar:testnet',
+});
+console.log('✓ [Issues #1982/#1984] Verified exact 7-decimal sub-cent x402 round-trip between SDK and Gateway!');
