@@ -1,4 +1,5 @@
 import { createPublicKey, verify } from "node:crypto";
+import { Money } from "./money.js";
 import type { PaidReceipt, PaidReceiptPayload } from "./types.js";
 
 function stableStringify(value: unknown): string {
@@ -15,12 +16,16 @@ function stableStringify(value: unknown): string {
 }
 
 export function receiptPayloadMessage(payload: PaidReceiptPayload): string {
-  return stableStringify(payload);
+  return stableStringify({ ...payload, amount: payload.amount.toJSON() });
 }
 
 export function decodeReceiptHeader(headerValue: string): PaidReceipt {
   const decoded = Buffer.from(headerValue, "base64url").toString("utf8");
-  return JSON.parse(decoded) as PaidReceipt;
+  const parsed = JSON.parse(decoded) as Record<string, unknown>;
+  return {
+    ...parsed,
+    amount: Money.fromJSON(parsed.amount),
+  } as PaidReceipt;
 }
 
 export function verifyReceipt(receipt: PaidReceipt): boolean {

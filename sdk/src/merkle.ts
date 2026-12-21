@@ -10,6 +10,7 @@
  */
 
 import * as crypto from "node:crypto";
+import { Money } from "./money.js";
 
 // ─── Receipt ─────────────────────────────────────────────────────────────────
 
@@ -22,8 +23,8 @@ export interface Receipt {
   channelId: string;
   /** Unique receipt identifier within the channel. */
   receiptId: string;
-  /** Amount charged in the channel's token unit (decimal string stored as number). */
-  amount: number;
+  /** Amount charged in the channel's token. */
+  amount: Money;
   /** Unix timestamp in seconds (UTC). */
   timestamp: number;
   /** Monotonically increasing counter — prevents replay. */
@@ -74,7 +75,7 @@ export interface MerkleProof {
 export interface SettlementRecord {
   channelId: string;
   receiptRoot: string;
-  totalAmount: number;
+  totalAmount: Money;
   receiptCount: number;
   /** Unix timestamp in seconds when the channel was settled. */
   settledAt: number;
@@ -98,7 +99,9 @@ function canonicalBytes(r: Receipt): Buffer {
   const parts = [
     r.channelId,
     r.receiptId,
-    String(r.amount),
+    r.amount.minorUnits.toString(),
+    r.amount.assetCode,
+    String(r.amount.decimals),
     String(r.timestamp),
     String(r.nonce),
     r.payerAddress,
@@ -284,7 +287,14 @@ export function buildSettlementRecord(
   settledAt?: number,
 ): SettlementRecord {
   const { root } = buildReceiptTree(receipts);
-  const totalAmount = receipts.reduce((sum, r) => sum + r.amount, 0);
+  const firstReceipt = receipts[0];
+  if (!firstReceipt) {
+    throw new Error("Cannot build a settlement record from an empty receipt list");
+  }
+  const totalAmount = receipts.slice(1).reduce(
+    (sum, receipt) => sum.add(receipt.amount),
+    firstReceipt.amount,
+  );
 
   return {
     channelId,

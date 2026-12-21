@@ -1,6 +1,8 @@
 /**
  * Retry configuration for SDK requests
  */
+import type { Money } from "./money.js";
+
 export interface Logger {
   info(message: string, meta?: Record<string, unknown>): void;
   warn(message: string, meta?: Record<string, unknown>): void;
@@ -45,7 +47,7 @@ export interface PaidReceiptPayload {
   route: string;
   unit: string;
   quantity: number;
-  amount: number;
+  amount: Money;
   rateCardVersion: string;
   exchangeRate: number | null;
   channelId: string;

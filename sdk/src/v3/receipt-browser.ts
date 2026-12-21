@@ -1,4 +1,5 @@
 import type { PaidReceipt } from '../types.js';
+import { Money } from "../money.js";
 
 export interface BrowserReceiptKey {
   keyId: string;
@@ -45,7 +46,7 @@ function receiptPayload(receipt: BrowserVerifiableReceipt): Record<string, unkno
     route: receipt.route,
     unit: receipt.unit,
     quantity: receipt.quantity,
-    amount: receipt.amount,
+    amount: Money.fromJSON(receipt.amount).toJSON(),
     rateCardVersion: receipt.rateCardVersion,
     exchangeRate: receipt.exchangeRate,
     channelId: receipt.channelId,
@@ -64,7 +65,7 @@ function isPaidReceipt(value: unknown): value is BrowserVerifiableReceipt {
     && typeof receipt.route === 'string'
     && typeof receipt.unit === 'string'
     && typeof receipt.quantity === 'number'
-    && typeof receipt.amount === 'number'
+    && isMoney(receipt.amount)
     && typeof receipt.rateCardVersion === 'string'
     && (receipt.exchangeRate === null || typeof receipt.exchangeRate === 'number')
     && typeof receipt.channelId === 'string'
@@ -73,6 +74,15 @@ function isPaidReceipt(value: unknown): value is BrowserVerifiableReceipt {
     && typeof receipt.signerPublicKey === 'string'
     && (receipt.keyId === undefined || typeof receipt.keyId === 'string')
     && typeof receipt.signature === 'string';
+}
+
+function isMoney(value: unknown): boolean {
+  try {
+    Money.fromJSON(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export async function verifyReceiptInBrowser(

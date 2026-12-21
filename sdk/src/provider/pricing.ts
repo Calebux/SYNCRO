@@ -1,57 +1,121 @@
+import { Money } from "../money.js";
+import type { SerializedMoney } from "../money.js";
+import { ValidationError } from "../errors.js";
+
+export type MoneyInput = Money | SerializedMoney;
+
 export interface RoutePricingRule {
-  price: number;
+  price: Money;
   currency?: string;
   description?: string;
 }
 
-export type PricingDeclarationInput = 
-  | number 
-  | RoutePricingRule
-  | Record<string, number | RoutePricingRule>;
+export interface PricingRuleInput {
+  price: MoneyInput;
+  currency?: string;
+  description?: string;
+}
+
+type NestedPricingDeclaration = {
+  defaultPrice?: MoneyInput;
+  currency?: string;
+  routes: Record<string, MoneyInput | PricingRuleInput>;
+};
+
+type DirectPricingDeclaration = {
+  defaultPrice?: MoneyInput;
+  currency?: string;
+} & Record<string, MoneyInput | PricingRuleInput | string | undefined>;
+
+export type PricingDeclarationInput =
+  | MoneyInput
+  | PricingRuleInput
+  | NestedPricingDeclaration
+  | DirectPricingDeclaration;
 
 export interface PricingDeclaration {
-  defaultPrice?: number;
+  defaultPrice?: Money;
   currency?: string;
   routes: Record<string, RoutePricingRule>;
 }
 
 export interface RoutePricing {
-  defaultPrice: number;
+  defaultPrice: Money;
   currency: string;
   match(method: string, path: string): RoutePricingRule;
 }
 
-export function pricing(input: PricingDeclarationInput | Record<string, any>): RoutePricing {
-  let defaultPrice = 0.01;
-  let defaultCurrency = 'USDC';
+const DEFAULT_PRICE = Money.parse("0.01", "USDC", 7);
+
+export function pricing(input: PricingDeclarationInput): RoutePricing {
+  const rawInput: unknown = input;
+  if (typeof rawInput === "number") {
+    throw new ValidationError("Pricing amounts must be Money values; number amounts are not supported.");
+  }
+
+  let defaultPrice = DEFAULT_PRICE;
+  let defaultCurrency = DEFAULT_PRICE.assetCode;
   const routes: Record<string, RoutePricingRule> = {};
 
-  if (typeof input === 'number') {
-    defaultPrice = input;
-  } else if (typeof input === 'object' && input !== null) {
-    if ('defaultPrice' in input && typeof (input as Record<string, any>).defaultPrice === 'number') {
-      defaultPrice = (input as Record<string, any>).defaultPrice;
+  if (isMoneyInput(input)) {
+    defaultPrice = requireMoney(input, "defaultPrice");
+    defaultCurrency = defaultPrice.assetCode;
+  } else if (isPricingRuleInput(input)) {
+    defaultPrice = requireMoney(input.price, "price");
+    defaultCurrency = input.currency ?? defaultPrice.assetCode;
+    if (defaultCurrency !== defaultPrice.assetCode) {
+      throw new ValidationError("Pricing currency must match the default price asset code.");
     }
-    if ('currency' in input && typeof (input as Record<string, any>).currency === 'string') {
-      defaultCurrency = (input as Record<string, any>).currency;
+  } else if (typeof input === "object" && input !== null) {
+    if ("defaultPrice" in input) {
+      defaultPrice = requireMoney(input.defaultPrice, "defaultPrice");
     }
-    const rawRoutes = ('routes' in input && typeof (input as Record<string, any>).routes === 'object' && (input as Record<string, any>).routes !== null)
-      ? (input as Record<string, any>).routes
-      : input;
+    if ("currency" in input) {
+      if (typeof input.currency !== "string") {
+        throw new ValidationError("Pricing currency must be a string.");
+      }
+      defaultCurrency = input.currency;
+    }
+    if (defaultCurrency !== defaultPrice.assetCode) {
+      throw new ValidationError("Pricing currency must match the default price asset code.");
+    }
+    let rawRoutes: Record<string, unknown>;
+    if ("routes" in input) {
+      if (typeof input.routes !== "object" || input.routes === null || Array.isArray(input.routes)) {
+        throw new ValidationError("Pricing routes must be an object.");
+      }
+      rawRoutes = input.routes as Record<string, unknown>;
+    } else {
+      rawRoutes = input as Record<string, unknown>;
+    }
 
     for (const [key, val] of Object.entries(rawRoutes)) {
-      if (key === 'defaultPrice' || key === 'currency') continue;
+      if (key === "defaultPrice" || key === "currency" || key === "routes") continue;
       const upperKey = key.trim().toUpperCase();
-      if (typeof val === 'number') {
-        routes[upperKey] = { price: val, currency: defaultCurrency };
-      } else if (typeof val === 'object' && val !== null && typeof val === 'object' && 'price' in val) {
+      if (isMoneyInput(val)) {
+        const price = requireMoney(val, `routes.${key}`);
+        routes[upperKey] = { price, currency: price.assetCode };
+      } else if (typeof val === "number") {
+        throw new ValidationError(`Pricing amount for "${key}" must be a Money value.`);
+      } else if (typeof val === "object" && val !== null && "price" in val) {
+        const rule = val as Record<string, unknown>;
+        const price = requireMoney(rule.price, `routes.${key}.price`);
+        const currency = typeof rule.currency === "string" ? rule.currency : price.assetCode;
+        if (currency !== price.assetCode) {
+          throw new ValidationError(`Pricing currency for "${key}" must match its price asset code.`);
+        }
+        const description = typeof rule.description === "string" ? rule.description : undefined;
         routes[upperKey] = {
-          price: Number((val as Record<string, any>).price),
-          currency: (typeof (val as Record<string, any>).currency === 'string' ? (val as Record<string, any>).currency : defaultCurrency),
-          description: (typeof (val as Record<string, any>).description === 'string' ? (val as Record<string, any>).description : undefined),
+          price,
+          currency,
+          ...(description === undefined ? {} : { description }),
         };
+      } else {
+        throw new ValidationError(`Pricing rule for "${key}" must be a Money value or pricing rule.`);
       }
     }
+  } else {
+    throw new ValidationError("Pricing must be declared with Money values.");
   }
 
   return {
@@ -91,6 +155,28 @@ export function pricing(input: PricingDeclarationInput | Record<string, any>): R
       return { price: defaultPrice, currency: defaultCurrency };
     }
   };
+}
+
+function requireMoney(value: unknown, label: string): Money {
+  if (!isMoneyInput(value)) {
+    throw new ValidationError(`${label} must be a Money value.`);
+  }
+  try {
+    return Money.fromJSON(value);
+  } catch (error) {
+    throw new ValidationError(
+      `${label} must be a valid Money value: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+function isMoneyInput(value: unknown): value is MoneyInput {
+  return value instanceof Money
+    || (typeof value === "object" && value !== null && "minorUnits" in value);
+}
+
+function isPricingRuleInput(value: unknown): value is PricingRuleInput {
+  return typeof value === "object" && value !== null && "price" in value;
 }
 
 function matchPath(pattern: string, path: string): boolean {

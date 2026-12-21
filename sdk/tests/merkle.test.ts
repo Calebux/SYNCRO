@@ -19,6 +19,9 @@ import {
   buildSettlementRecord,
 } from "../src/merkle.js";
 import type { Receipt, MerkleProof } from "../src/merkle.js";
+import { Money } from "../src/money.js";
+
+const money = (minorUnits: bigint) => new Money(minorUnits, "USDC", 7);
 
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
@@ -26,7 +29,7 @@ function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
   return {
     channelId: "chan-001",
     receiptId: "rcpt-001",
-    amount: 100,
+    amount: money(100n),
     timestamp: 1_700_000_000,
     nonce: 1,
     payerAddress: "GPAYER000000000000000000000000000000000000000000000000",
@@ -38,7 +41,7 @@ function makeReceipt(overrides: Partial<Receipt> = {}): Receipt {
 
 function makeReceipts(count: number): Receipt[] {
   return Array.from({ length: count }, (_, i) =>
-    makeReceipt({ receiptId: `rcpt-${String(i + 1).padStart(3, "0")}`, nonce: i + 1, amount: (i + 1) * 10 }),
+    makeReceipt({ receiptId: `rcpt-${String(i + 1).padStart(3, "0")}`, nonce: i + 1, amount: money(BigInt((i + 1) * 10)) }),
   );
 }
 
@@ -69,7 +72,15 @@ describe("hashLeaf", () => {
       "description",
     ];
     for (const field of fields) {
-      const modified = { ...base, [field]: field === "amount" || field === "timestamp" || field === "nonce" ? 999 : "CHANGED" };
+      const modified = { ...base };
+      if (field === "amount") modified.amount = money(999n);
+      else if (field === "timestamp") modified.timestamp = 999;
+      else if (field === "nonce") modified.nonce = 999;
+      else if (field === "channelId") modified.channelId = "CHANGED";
+      else if (field === "receiptId") modified.receiptId = "CHANGED";
+      else if (field === "payerAddress") modified.payerAddress = "CHANGED";
+      else if (field === "payeeAddress") modified.payeeAddress = "CHANGED";
+      else modified.description = "CHANGED";
       expect(hashLeaf(modified)).not.toBe(hashLeaf(base));
     }
   });
@@ -116,7 +127,7 @@ describe("buildReceiptTree", () => {
   it("root changes when a receipt changes", () => {
     const receipts = makeReceipts(4);
     const { root: root1 } = buildReceiptTree(receipts);
-    receipts[2]!.amount = 9999;
+    receipts[2] = { ...receipts[2]!, amount: money(9999n) };
     const { root: root2 } = buildReceiptTree(receipts);
     expect(root1).not.toBe(root2);
   });
@@ -199,7 +210,10 @@ describe("verifyInclusion", () => {
   it("returns false when the receipt amount is tampered", () => {
     const { receipts, root, tree } = setup(4);
     const proof = generateProof(receipts[2]!, tree)!;
-    const tampered = { ...receipts[2]!, amount: receipts[2]!.amount + 1 };
+    const tampered = {
+      ...receipts[2]!,
+      amount: money(receipts[2]!.amount.minorUnits + 1n),
+    };
     expect(verifyInclusion(tampered, proof, root)).toBe(false);
   });
 
@@ -252,9 +266,9 @@ describe("buildSettlementRecord", () => {
 
   it("sums totalAmount correctly", () => {
     const receipts = makeReceipts(4);
-    const expected = receipts.reduce((s, r) => s + r.amount, 0);
+    const expected = receipts.slice(1).reduce((sum, receipt) => sum.add(receipt.amount), receipts[0]!.amount);
     const record = buildSettlementRecord("chan-001", receipts);
-    expect(record.totalAmount).toBe(expected);
+    expect(record.totalAmount.minorUnits).toBe(expected.minorUnits);
   });
 
   it("stores receiptCount", () => {
@@ -303,7 +317,7 @@ describe("end-to-end: settle a channel and prove one receipt", () => {
     expect(verifyInclusion(target, proof, settlement.receiptRoot)).toBe(true);
 
     // 5. Tampered receipt fails.
-    const tampered = { ...target, amount: target.amount + 1 };
+    const tampered = { ...target, amount: money(target.amount.minorUnits + 1n) };
     expect(verifyInclusion(tampered, proof, settlement.receiptRoot)).toBe(false);
   });
 });

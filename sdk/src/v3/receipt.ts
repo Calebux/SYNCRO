@@ -1,4 +1,5 @@
-import { sign as signDetached, verify as verifySignature } from "node:crypto";
+import { verify as verifySignature } from "node:crypto";
+import { Money } from "../money.js";
 
 export type ReceiptUnit = "second" | "minute" | "hour" | "request";
 
@@ -9,9 +10,9 @@ export interface IndependentReceipt {
   unit: ReceiptUnit;
   quantity: number;
   exchangeRate: number;
-  amountMinor: number;
+  amountMinor: Money;
   currency: string;
-  rateCard: Record<ReceiptUnit, number>;
+  rateCard: Record<ReceiptUnit, Money>;
   issuedAt: string;
   signature: string;
 }
@@ -32,8 +33,8 @@ export interface ReceiptFailure {
     | "NONCE_MISMATCH"
     | "MALFORMED_RECEIPT";
   message: string;
-  expected?: string | number;
-  actual?: string | number;
+  expected?: string | Money;
+  actual?: string | Money;
 }
 
 export interface VerifyReceiptInput {
@@ -45,7 +46,7 @@ export interface VerifyReceiptInput {
 
 export interface VerifyReceiptResult {
   ok: boolean;
-  derivedAmountMinor?: number;
+  derivedAmountMinor?: Money;
   failures: ReceiptFailure[];
 }
 
@@ -57,13 +58,13 @@ export function canonicalizeReceiptForSigning(receipt: IndependentReceipt): stri
     unit: receipt.unit,
     quantity: receipt.quantity,
     exchangeRate: receipt.exchangeRate,
-    amountMinor: receipt.amountMinor,
+    amountMinor: receipt.amountMinor.toJSON(),
     currency: receipt.currency,
     issuedAt: receipt.issuedAt,
     rateCard: Object.keys(receipt.rateCard)
       .sort()
-      .reduce<Record<string, number>>((acc, key) => {
-        acc[key] = receipt.rateCard[key as ReceiptUnit];
+      .reduce<Record<string, unknown>>((acc, key) => {
+        acc[key] = receipt.rateCard[key as ReceiptUnit].toJSON();
         return acc;
       }, {}),
   };
@@ -87,12 +88,49 @@ function verifyDetachedSignature(
   }
 }
 
-function deriveAmountMinor(receipt: IndependentReceipt): number | null {
+function deriveAmountMinor(receipt: IndependentReceipt): Money | null {
   const rate = receipt.rateCard[receipt.unit];
-  if (typeof rate !== "number" || Number.isNaN(rate)) {
+  if (!(rate instanceof Money) || !Number.isFinite(receipt.quantity) || !Number.isFinite(receipt.exchangeRate)) {
     return null;
   }
-  return Math.round(rate * receipt.quantity * receipt.exchangeRate);
+  if (
+    rate.assetCode !== receipt.amountMinor.assetCode
+    || rate.assetCode !== receipt.currency
+    || rate.decimals !== receipt.amountMinor.decimals
+  ) {
+    return null;
+  }
+  const quantity = decimalRatio(receipt.quantity);
+  const exchangeRate = decimalRatio(receipt.exchangeRate);
+  if (!quantity || !exchangeRate) return null;
+  const numerator = rate.minorUnits * quantity.numerator * exchangeRate.numerator;
+  const denominator = quantity.denominator * exchangeRate.denominator;
+  const roundedUnits = roundRatio(numerator, denominator);
+  return new Money(roundedUnits, rate.assetCode, rate.decimals);
+}
+
+function decimalRatio(value: number): { numerator: bigint; denominator: bigint } | null {
+  if (!Number.isFinite(value)) return null;
+  const text = value.toString().toLowerCase();
+  const match = /^(-?)(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/.exec(text);
+  if (!match) return null;
+  const sign = match[1] === "-" ? -1n : 1n;
+  const fraction = match[3] ?? "";
+  const exponent = Number(match[4] ?? "0") - fraction.length;
+  let numerator = BigInt(`${match[2]}${fraction}`) * sign;
+  let denominator = 1n;
+  if (exponent >= 0) numerator *= 10n ** BigInt(exponent);
+  else denominator = 10n ** BigInt(-exponent);
+  return { numerator, denominator };
+}
+
+function roundRatio(numerator: bigint, denominator: bigint): bigint {
+  const quotient = numerator / denominator;
+  const remainder = numerator % denominator;
+  const absoluteRemainder = remainder < 0n ? -remainder : remainder;
+  if (absoluteRemainder * 2n < denominator) return quotient;
+  if (numerator >= 0n) return quotient + 1n;
+  return absoluteRemainder * 2n === denominator ? quotient : quotient - 1n;
 }
 
 export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
@@ -128,7 +166,12 @@ export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
     });
   }
 
-  if (derivedAmountMinor !== null && derivedAmountMinor !== receipt.amountMinor) {
+  if (
+    derivedAmountMinor !== null
+    && (derivedAmountMinor.assetCode !== receipt.amountMinor.assetCode
+      || derivedAmountMinor.decimals !== receipt.amountMinor.decimals
+      || derivedAmountMinor.minorUnits !== receipt.amountMinor.minorUnits)
+  ) {
     failures.push({
       check: "amount",
       code: "AMOUNT_MISMATCH",
@@ -150,7 +193,7 @@ export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
 
   return {
     ok: failures.length === 0,
-    derivedAmountMinor: derivedAmountMinor ?? undefined,
+    ...(derivedAmountMinor === null ? {} : { derivedAmountMinor }),
     failures,
   };
 }

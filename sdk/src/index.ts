@@ -26,6 +26,9 @@ export {
 } from "./errors.js";
 export type { RetryPolicy, ProblemDetails } from "./errors.js";
 
+export { Money } from "./money.js";
+export type { SerializedMoney } from "./money.js";
+
 export {
   verifyWebhookSignature,
   parseWebhookHeaders,
@@ -83,8 +86,10 @@ export type {
   RoutePricingRule,
   PricingDeclarationInput,
   PricingDeclaration,
+  PricingRuleInput,
   RoutePricing,
   SyncroReceipt,
+  MoneyInput,
   FailureMode,
   FailureHandler,
   MeteredOptions,

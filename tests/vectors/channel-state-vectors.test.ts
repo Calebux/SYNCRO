@@ -21,6 +21,11 @@ interface TestVector {
     windowEnd: number;
   };
   signingKey: string;
+  expected: {
+    encoded: string;
+    digest: string;
+    signature: string;
+  };
 }
 
 interface VectorFile {
@@ -46,23 +51,15 @@ describe('Cross-language channel-state test vectors (TypeScript suite)', () => {
     const signer = new HmacChannelStateSigner(vector.signingKey);
 
     describe(vector.name, () => {
-      it('encodes deterministically', () => {
+      it('matches the shared canonical encoding', () => {
         const encoded1 = encodeChannelState(state);
-        const encoded2 = encodeChannelState(state);
-        expect(encoded1).toBe(encoded2);
+        expect(encoded1).toBe(vector.expected.encoded);
       });
 
-      it('hashes deterministically', () => {
-        const digest1 = channelStateDigest(state);
-        const digest2 = channelStateDigest(state);
-        expect(digest1).toBe(digest2);
-      });
-
-      it('signs and verifies correctly', () => {
+      it('matches the shared digest and signature', () => {
+        expect(channelStateDigest(state)).toBe(vector.expected.digest);
         const signed = signChannelState(state, signer);
-        expect(signed.state).toBe(state);
-        expect(typeof signed.signature).toBe('string');
-        expect(signed.signature.length).toBeGreaterThan(0);
+        expect(signed.signature).toBe(vector.expected.signature);
       });
     });
   }

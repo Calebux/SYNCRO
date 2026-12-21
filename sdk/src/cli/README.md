@@ -31,7 +31,7 @@ syncro-import-openapi <spec-file> [options]
 #### Options
 
 - `-o, --output <file>` - Output file path (default: pricing.json)
-- `--default-price <num>` - Default price per operation (default: 0.01)
+- `--default-price <amount>` - Exact decimal price per operation (default: 0.01)
 - `-h, --help` - Show help message
 
 ### Examples
@@ -56,11 +56,11 @@ The importer supports the `x-syncro-price` vendor extension to set custom pricin
     "/users": {
       "get": {
         "summary": "List users",
-        "x-syncro-price": 0.02
+        "x-syncro-price": "0.02"
       },
       "post": {
         "summary": "Create user",
-        "x-syncro-price": 0.10
+        "x-syncro-price": "0.10"
       }
     }
   }
@@ -73,15 +73,15 @@ The generated pricing file follows the SYNCRO provider pricing format:
 
 ```json
 {
-  "defaultPrice": 0.01,
+  "defaultPrice": { "minorUnits": "1000000", "assetCode": "USDC", "decimals": 7 },
   "currency": "USDC",
   "routes": {
     "GET /users": {
-      "price": 0.02,
+      "price": { "minorUnits": "2000000", "assetCode": "USDC", "decimals": 7 },
       "description": "List users"
     },
     "POST /users": {
-      "price": 0.10,
+      "price": { "minorUnits": "10000000", "assetCode": "USDC", "decimals": 7 },
       "description": "Create user"
     }
   }

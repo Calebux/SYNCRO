@@ -7,6 +7,7 @@
  */
 
 import { AuthError, SyncroError, ValidationError } from "../errors.js";
+import { Money } from "../money.js";
 
 /** Scopes a caller may hold. Each channel operation requires exactly one. */
 export const CHANNEL_SCOPE = {
@@ -36,6 +37,7 @@ const SCOPE_FOR_OPERATION: Record<ChannelOperation, ChannelScope> = {
 
 /** How many recent balance observations are kept for the burn-rate estimate. */
 const BURN_RATE_WINDOW = 8;
+const STELLAR_TOKEN_DECIMALS = 7;
 
 export type ChannelLifecycleState = "open" | "closing" | "dispute" | "closed";
 
@@ -60,8 +62,8 @@ export interface ChannelTransport {
  * adds `amount` so a workflow does not run the channel dry.
  */
 export interface AutoTopUpConfig {
-  floor: bigint;
-  amount: bigint;
+  floor: Money;
+  amount: Money;
 }
 
 export interface ChannelClientOptions {
@@ -79,15 +81,15 @@ export interface ChannelClientOptions {
 export interface OpenChannelInput {
   counterparty: string;
   token: string;
-  deposit: bigint;
+  deposit: Money;
   /** Dispute window in seconds. Stored and reported again when the channel closes. */
   disputeWindowSeconds: bigint;
 }
 
 export interface InitiateCloseInput {
   channelId: bigint;
-  balanceA: bigint;
-  balanceB: bigint;
+  balanceA: Money;
+  balanceB: Money;
   sequence: bigint;
 }
 
@@ -97,9 +99,9 @@ export interface ChannelView {
   depositor: string;
   counterparty: string;
   token: string;
-  /** Depositor-side balance, in atomic units. This is the balance that spends down. */
-  balance: bigint;
-  counterpartyBalance: bigint;
+  /** Depositor-side balance; Stellar token amounts use seven decimal places. */
+  balance: Money;
+  counterpartyBalance: Money;
   sequence: bigint;
   state: ChannelLifecycleState;
   /**
@@ -112,14 +114,14 @@ export interface ChannelView {
 
 export interface ChannelBalance {
   channelId: bigint;
-  balance: bigint;
-  counterpartyBalance: bigint;
+  balance: Money;
+  counterpartyBalance: Money;
   state: ChannelLifecycleState;
   /**
    * Depositor-balance decrease per second, from recent observations.
    * Null until two observations exist.
    */
-  burnRatePerSecond: bigint | null;
+  burnRatePerSecond: Money | null;
 }
 
 /**
@@ -146,10 +148,10 @@ export interface CloseResult {
 
 export interface EnsureFundedResult {
   channel: ChannelView;
-  balance: bigint;
+  balance: Money;
   toppedUp: boolean;
-  /** Atomic units added by this call. Zero when the balance was above the floor. */
-  amount: bigint;
+  /** Amount added by this call. Zero when the balance was above the floor. */
+  amount: Money;
 }
 
 /**
@@ -171,7 +173,7 @@ export class ChannelScopeError extends AuthError {
 
 interface BalanceSample {
   atMs: number;
-  balance: bigint;
+  balance: Money;
 }
 
 /**
@@ -200,6 +202,9 @@ export class ChannelClient {
       throw new ValidationError("caller is required.");
     }
     if (options.autoTopUp) {
+      assertMoney(options.autoTopUp.floor, "autoTopUp.floor");
+      assertMoney(options.autoTopUp.amount, "autoTopUp.amount");
+      assertSameAsset(options.autoTopUp.floor, options.autoTopUp.amount);
       assertNonNegative(options.autoTopUp.floor, "autoTopUp.floor");
       assertPositive(options.autoTopUp.amount, "autoTopUp.amount");
     }
@@ -217,8 +222,10 @@ export class ChannelClient {
     this.assertScope("open");
     assertAddress(input.counterparty, "counterparty");
     assertAddress(input.token, "token");
+    assertMoney(input.deposit, "deposit");
+    assertChannelAsset(input.deposit, input.token);
     assertPositive(input.deposit, "deposit");
-    assertNonNegative(input.disputeWindowSeconds, "disputeWindowSeconds");
+    assertNonNegativeInteger(input.disputeWindowSeconds, "disputeWindowSeconds");
     if (input.counterparty === this.caller) {
       throw new ValidationError("counterparty must be a different address from the caller.");
     }
@@ -228,7 +235,7 @@ export class ChannelClient {
         depositor: this.caller,
         counterparty: input.counterparty,
         token: input.token,
-        deposit_amount: input.deposit,
+        deposit_amount: input.deposit.minorUnits,
         dispute_window: input.disputeWindowSeconds,
       }),
     );
@@ -238,15 +245,16 @@ export class ChannelClient {
   }
 
   /** Add funds to the depositor side of an open channel. */
-  async topUp(channelId: bigint, amount: bigint): Promise<ChannelView> {
+  async topUp(channelId: bigint, amount: Money): Promise<ChannelView> {
     this.assertScope("top_up");
     assertChannelId(channelId);
+    assertMoney(amount, "amount");
     assertPositive(amount, "amount");
 
     await this.transport.invoke(
       this.call("top_up", {
         channel_id: channelId,
-        amount,
+        amount: amount.minorUnits,
         depositor: this.caller,
       }),
     );
@@ -265,7 +273,7 @@ export class ChannelClient {
    * Burn rate in atomic units per second. Null until this client has observed
    * the channel balance twice.
    */
-  async getBurnRate(channelId: bigint): Promise<bigint | null> {
+  async getBurnRate(channelId: bigint): Promise<Money | null> {
     const balance = await this.getBalance(channelId);
     return balance.burnRatePerSecond;
   }
@@ -283,12 +291,14 @@ export class ChannelClient {
     assertChannelId(channelId);
 
     const current = await this.load(channelId);
-    if (current.balance > this.autoTopUp.floor) {
+    assertChannelAsset(this.autoTopUp.floor, current.token);
+    assertChannelAsset(this.autoTopUp.amount, current.token);
+    if (current.balance.minorUnits > this.autoTopUp.floor.minorUnits) {
       return {
         channel: current,
         balance: current.balance,
         toppedUp: false,
-        amount: 0n,
+        amount: new Money(0n, current.token, STELLAR_TOKEN_DECIMALS),
       };
     }
 
@@ -296,7 +306,7 @@ export class ChannelClient {
     await this.transport.invoke(
       this.call("top_up", {
         channel_id: channelId,
-        amount,
+        amount: amount.minorUnits,
         depositor: this.caller,
       }),
     );
@@ -316,6 +326,9 @@ export class ChannelClient {
   async initiateClose(input: InitiateCloseInput): Promise<CloseResult> {
     this.assertScope("initiate_close");
     assertChannelId(input.channelId);
+    assertMoney(input.balanceA, "balanceA");
+    assertMoney(input.balanceB, "balanceB");
+    assertSameAsset(input.balanceA, input.balanceB);
     assertNonNegative(input.balanceA, "balanceA");
     assertNonNegative(input.balanceB, "balanceB");
     if (input.sequence <= 0n) {
@@ -325,8 +338,8 @@ export class ChannelClient {
     await this.transport.invoke(
       this.call("initiate_close", {
         channel_id: input.channelId,
-        balance_a: input.balanceA,
-        balance_b: input.balanceB,
+        balance_a: input.balanceA.minorUnits,
+        balance_b: input.balanceB.minorUnits,
         seq: input.sequence,
         sig: this.caller,
       }),
@@ -388,7 +401,7 @@ export class ChannelClient {
     const sample: BalanceSample = { atMs: this.now(), balance: channel.balance };
     const existing = this.samples.get(key) ?? [];
     const last = existing[existing.length - 1];
-    if (last && last.atMs === sample.atMs && last.balance === sample.balance) {
+    if (last && last.atMs === sample.atMs && last.balance.compare(sample.balance) === 0) {
       return;
     }
     const next = [...existing, sample].slice(-BURN_RATE_WINDOW);
@@ -428,7 +441,7 @@ export class ChannelClient {
   }
 }
 
-function burnRate(samples: readonly BalanceSample[]): bigint | null {
+function burnRate(samples: readonly BalanceSample[]): Money | null {
   if (samples.length < 2) return null;
   const first = samples[0];
   const last = samples[samples.length - 1];
@@ -441,12 +454,15 @@ function burnRate(samples: readonly BalanceSample[]): bigint | null {
     const prev = samples[i - 1];
     const curr = samples[i];
     if (!prev || !curr) continue;
-    if (prev.balance > curr.balance) burned += prev.balance - curr.balance;
+    if (prev.balance.minorUnits > curr.balance.minorUnits) {
+      burned += prev.balance.minorUnits - curr.balance.minorUnits;
+    }
   }
 
   const elapsedSec = BigInt(Math.floor(elapsedMs / 1000));
-  if (elapsedSec === 0n) return (burned * 1000n) / BigInt(elapsedMs);
-  return burned / elapsedSec;
+  const perSecond =
+    elapsedSec === 0n ? (burned * 1000n) / BigInt(elapsedMs) : burned / elapsedSec;
+  return new Money(perSecond, first.balance.assetCode, first.balance.decimals);
 }
 
 function decodeChannel(raw: unknown): ChannelView {
@@ -454,13 +470,22 @@ function decodeChannel(raw: unknown): ChannelView {
     throw new ValidationError("Channel response must be an object.");
   }
   const record = raw as Record<string, unknown>;
+  const token = requireAddress(field(record, "token"), "token");
   return {
     id: requireBigint(field(record, "id"), "id"),
     depositor: requireAddress(field(record, "depositor"), "depositor"),
     counterparty: requireAddress(field(record, "counterparty"), "counterparty"),
-    token: requireAddress(field(record, "token"), "token"),
-    balance: requireBigint(field(record, "balance_a"), "balance_a"),
-    counterpartyBalance: requireBigint(field(record, "balance_b"), "balance_b"),
+    token,
+    balance: new Money(
+      requireMinorUnits(field(record, "balance_a"), "balance_a"),
+      token,
+      STELLAR_TOKEN_DECIMALS,
+    ),
+    counterpartyBalance: new Money(
+      requireMinorUnits(field(record, "balance_b"), "balance_b"),
+      token,
+      STELLAR_TOKEN_DECIMALS,
+    ),
     sequence: requireBigint(field(record, "sequence"), "sequence"),
     state: parseState(field(record, "state")),
     disputeDeadline: requireBigint(field(record, "dispute_deadline"), "dispute_deadline"),
@@ -507,6 +532,12 @@ function requireBigint(value: unknown, label: string): bigint {
   throw new ValidationError(`${label} must be an integer.`);
 }
 
+function requireMinorUnits(value: unknown, label: string): bigint {
+  if (typeof value === "bigint") return value;
+  if (typeof value === "string" && /^(?:0|-?[1-9]\d*)$/.test(value)) return BigInt(value);
+  throw new ValidationError(`${label} must be an integer string or bigint.`);
+}
+
 function requireAddress(value: unknown, label: string): string {
   if (typeof value !== "string" || value.length === 0) {
     throw new ValidationError(`${label} must be an address.`);
@@ -526,14 +557,43 @@ function assertChannelId(channelId: bigint): void {
   }
 }
 
-function assertPositive(value: bigint, label: string): void {
-  if (typeof value !== "bigint" || value <= 0n) {
+function assertPositive(value: Money, label: string): void {
+  if (value.minorUnits <= 0n) {
     throw new ValidationError(`${label} must be greater than zero.`);
   }
 }
 
-function assertNonNegative(value: bigint, label: string): void {
+function assertNonNegative(value: Money, label: string): void {
+  if (value.minorUnits < 0n) {
+    throw new ValidationError(`${label} must be zero or greater.`);
+  }
+}
+
+function assertNonNegativeInteger(value: bigint, label: string): void {
   if (typeof value !== "bigint" || value < 0n) {
     throw new ValidationError(`${label} must be zero or greater.`);
+  }
+}
+
+function assertMoney(value: unknown, label: string): asserts value is Money {
+  if (!(value instanceof Money)) {
+    throw new ValidationError(`${label} must be a Money value.`);
+  }
+  if (value.decimals !== STELLAR_TOKEN_DECIMALS) {
+    throw new ValidationError(`${label} must use ${STELLAR_TOKEN_DECIMALS} decimal places.`);
+  }
+}
+
+function assertSameAsset(left: Money, right: Money): void {
+  try {
+    left.compare(right);
+  } catch (error) {
+    throw new ValidationError(error instanceof Error ? error.message : "Money assets do not match.");
+  }
+}
+
+function assertChannelAsset(value: Money, token: string): void {
+  if (value.assetCode !== token) {
+    throw new ValidationError("Money assetCode must match the channel token.");
   }
 }

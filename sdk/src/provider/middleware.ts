@@ -1,11 +1,13 @@
 import { pricing, type RoutePricing, type PricingDeclarationInput, type RoutePricingRule } from './pricing.js';
+import { Money } from "../money.js";
+import { ValidationError } from "../errors.js";
 
 export interface SyncroReceipt {
   id: string;
   timestamp: string;
   route: string;
   method: string;
-  amount: number;
+  amount: Money;
   currency: string;
   payer?: string;
   signature?: string;
@@ -109,15 +111,21 @@ export function metered<
     const method = req.method ?? '';
     const path = req.path || req.url?.split('?')[0] || '/';
     const costRule = routePricing.match(method, path);
+    if (!(costRule.price instanceof Money)) {
+      throw new ValidationError("Route pricing amounts must be Money values.");
+    }
+    if (costRule.currency !== undefined && costRule.currency !== costRule.price.assetCode) {
+      throw new ValidationError("Route pricing currency must match its Money asset code.");
+    }
 
-    if (costRule.price <= 0) {
+    if (costRule.price.minorUnits <= 0n) {
       const receipt: SyncroReceipt = {
         id: `rcpt_${Math.random().toString(36).substring(2, 11)}_${Date.now()}`,
         timestamp: new Date().toISOString(),
         route: path,
         method,
-        amount: 0,
-        currency: costRule.currency || routePricing.currency,
+        amount: new Money(0n, costRule.price.assetCode, costRule.price.decimals),
+        currency: costRule.price.assetCode,
         status: 'free',
       };
       if (typeof res.setHeader === 'function') {
@@ -156,8 +164,8 @@ export function metered<
           },
           accepts: [{
             scheme: 'exact',
-            amount: String(costRule.price),
-            asset: costRule.currency || routePricing.currency,
+            amount: costRule.price.minorUnits.toString(),
+            asset: costRule.price.assetCode,
             payTo: options.apiKey ? 'syncro-provider' : 'gateway',
           }]
         };
@@ -170,7 +178,7 @@ export function metered<
           return res.status(402).json({
             error: 'Payment Required',
             message: 'Valid payment proof (X-Syncro-Payment-Proof or PAYMENT-SIGNATURE) is required',
-            required: costRule,
+            required: { ...costRule, price: costRule.price.toJSON() },
           });
         }
         return next(new Error('Payment Required'));
@@ -182,7 +190,7 @@ export function metered<
         route: path,
         method,
         amount: costRule.price,
-        currency: costRule.currency || routePricing.currency,
+        currency: costRule.price.assetCode,
         ...(proof === undefined ? {} : { payer: proof }),
         status: 'settled',
       };
@@ -211,8 +219,8 @@ export function metered<
           timestamp: new Date().toISOString(),
           route: path,
           method,
-          amount: 0,
-          currency: costRule.currency || routePricing.currency,
+          amount: new Money(0n, costRule.price.assetCode, costRule.price.decimals),
+          currency: costRule.price.assetCode,
           status: 'free',
         };
         if (typeof res.setHeader === 'function') {

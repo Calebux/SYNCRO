@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "syncro-paid-fetch"
+version = "0.1.0"
+description = "Async httpx consumer client for SYNCRO paid endpoints"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+  "cryptography>=42",
+  "httpx>=0.27,<1",
+  "stellar-sdk>=12,<14",
+]
+
+[project.urls]
+Repository = "https://github.com/Kingsuite/SYNCRO"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["syncro_paid_fetch*"]
+
+[tool.unittest]
+start-directory = "tests"
