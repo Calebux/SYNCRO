@@ -584,6 +584,54 @@ fn watchtower_submit_newer_state_during_dispute_window() {
     assert_eq!(token_client.balance(&watchtower), wt_before + 50);
 }
 
+/// After a successful watchtower submission near the deadline, the deadline
+/// is extended to now + dispute_window, giving the other party a full fresh
+/// window to respond — same behaviour as `dispute`.
+#[test]
+fn watchtower_submit_resets_deadline_to_full_window() {
+    let (env, client, depositor, counterparty, watchtower, _token, token_client, channel_id) =
+        setup_watchtower();
+
+    client.register_watchtower(&channel_id, &depositor, &watchtower, &50);
+    client.initiate_close(&channel_id, &700, &250, &1, &depositor);
+
+    let before_submit = client.get_channel(&channel_id).unwrap();
+    // Advance to just before the original deadline.
+    let near_expiry = before_submit.dispute_deadline - 1;
+    env.ledger().set_timestamp(near_expiry);
+
+    // Watchtower submits a newer state near the deadline.
+    client.watchtower_submit(
+        &channel_id,
+        &watchtower,
+        &600,
+        &350,
+        &2,
+        &depositor,
+        &counterparty,
+    );
+
+    let after_submit = client.get_channel(&channel_id).unwrap();
+    // New deadline must be now + W, not the original deadline.
+    let expected_new_deadline = near_expiry + W;
+    assert_eq!(
+        after_submit.dispute_deadline,
+        expected_new_deadline,
+        "watchtower_submit must reset deadline to now + dispute_window"
+    );
+    // finalize must still be blocked (new window is active).
+    let result = client.try_finalize(&channel_id, &2);
+    assert_eq!(result, Err(Ok(Error::DisputeWindowActive)));
+
+    // After the reset window elapses, finalize succeeds.
+    env.ledger().set_timestamp(after_submit.dispute_deadline + 1);
+    let dep_before = token_client.balance(&depositor);
+    let cp_before = token_client.balance(&counterparty);
+    client.finalize(&channel_id, &2);
+    assert_eq!(token_client.balance(&depositor), dep_before + 600);
+    assert_eq!(token_client.balance(&counterparty), cp_before + 350);
+}
+
 #[test]
 fn watchtower_submit_older_state_rejected() {
     let (_env, client, depositor, counterparty, watchtower, _token, _tc, channel_id) =
