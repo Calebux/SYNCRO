@@ -33,6 +33,41 @@ export interface ProviderRegistration {
   updatedAt: string;
 }
 
+/**
+ * The only provider shape that may leave the API: a `ProviderRegistration`
+ * without its authentication secret (#1973). There is no `providerSecret`
+ * field, so a route can never leak it by accident.
+ */
+export type ProviderView = Omit<ProviderRegistration, 'providerSecret'>;
+
+/**
+ * Strip the provider authentication secret before a provider object is
+ * serialized into a response (#1973).
+ *
+ * The secret is returned exactly once — at registration (or rotation) — and
+ * never by any read or update route, where it would otherwise reach browser
+ * devtools, logs, support screenshots and response-logging proxies.
+ *
+ * The allowlist is explicit so a new sensitive field on `ProviderRegistration`
+ * is never exposed implicitly; adding a field is a deliberate, reviewed change.
+ */
+export function toProviderView(provider: ProviderRegistration): ProviderView {
+  return {
+    providerId: provider.providerId,
+    identity: provider.identity,
+    payoutAddress: provider.payoutAddress,
+    upstreamBaseUrl: provider.upstreamBaseUrl,
+    agreementTerms: provider.agreementTerms,
+    mode: provider.mode,
+    payoutVerified: provider.payoutVerified,
+    payoutChallenge: provider.payoutChallenge,
+    degradedMode: provider.degradedMode,
+    rateLimit: provider.rateLimit,
+    createdAt: provider.createdAt,
+    updatedAt: provider.updatedAt,
+  };
+}
+
 export interface RegisteredRoute {
   routeId: string;
   providerId: string;

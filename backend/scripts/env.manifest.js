@@ -267,6 +267,7 @@ const optional = [
   'ADMISSION_PARALLEL_CHECKS',
   'ADMISSION_REVOCATION_CHECK_INTERVAL_MS',
   'ADMISSION_REDIS_KEY_PREFIX',
+  'PAYOUT_CHANGE_COOLING_OFF_MS',
 ];
 
 /** Deprecated names that must NOT appear as active keys in .env.example. */

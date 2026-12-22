@@ -68,6 +68,15 @@ variables are optional with safe defaults and are documented in
 Jitter and SWR factors are shared by both services through `RedisCacheAdapter`.
 Set `EXCHANGE_RATE_CACHE_SWR_FACTOR=0` to disable stale-while-revalidate.
 
+### Backend payout safety (issue #1971)
+
+`PAYOUT_CHANGE_COOLING_OFF_MS` is the server-side cooling-off window for
+provider payout-address changes. Callers **never** supply it — a provider key,
+stolen or not, cannot shorten the delay introduced for #1610. Defaults to
+`86400000` (24 h); the server refuses to boot with a value below the `3600000`
+(1 h) floor. Operators may shorten an individual in-flight window through the
+audited `POST /api/admin/payout-changes/{changeId}/cooling-off` endpoint.
+
 ### Client (required to build — `client/scripts/env.manifest.js`)
 
 `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`,

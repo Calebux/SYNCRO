@@ -1,24 +1,32 @@
-# Pull Request Template
 
-## Summary
+## Description
 
-<!-- What does this change do and why? -->
+Briefly describe what this PR does.
 
-## Issue
+---
 
-<!-- Link the issue(s), e.g. Closes #123 -->
+## Related Issue
 
-## Changes
+Closes #
 
-<!-- Key code, migration, and docs changes -->
+---
 
-## Trusted inputs
+## Test Plan
 
-- [ ] This change does not add a new trusted input (header, body field, or query param) on the paid path.
-- [ ] This change adds a new trusted input, and `docs/security/v3-metered-rails-threat-model.md` (Trusted Inputs table) is updated with its source and verifier.
+- [ ] Tested locally
+- [ ] Verified expected behavior
+- [ ] No regressions introduced
+
+---
+
+## Screenshots (if applicable)
+
+---
 
 ## Checklist
 
-- [ ] Tests added/updated and passing
-- [ ] Docs updated
-- [ ] No unrelated changes
+- [ ] Code builds successfully
+- [ ] Tests pass
+- [ ] Domain terms and field names verified against [docs/DOMAIN_GLOSSARY_AND_DATA_MODEL.md](../docs/DOMAIN_GLOSSARY_AND_DATA_MODEL.md)
+- [ ] Follows project conventions
+- [ ] No sensitive data exposed
