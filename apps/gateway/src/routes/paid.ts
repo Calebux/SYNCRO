@@ -57,8 +57,15 @@ paidRouter.post('/v1/paid', async (req: Request, res: Response) => {
     settled = true;
     req.off('close', onClose);
 
+    // Release on 5xx to avoid billing server errors
+    if (upstream.status >= 500) {
+      await release(reservation);
+      res.status(upstream.status).set(upstream.headers['content-type'] ? { 'content-type': upstream.headers['content-type'] } : {}).send(upstream.body);
+      return;
+    }
+
     await commit(reservation);
-    res.status(upstream.status).json(upstream.body);
+    res.status(upstream.status).set(upstream.headers['content-type'] ? { 'content-type': upstream.headers['content-type'] } : {}).send(upstream.body);
   } catch (err) {
     if (settled) {
       // Aborted due to disconnect; reservation already resolved.
