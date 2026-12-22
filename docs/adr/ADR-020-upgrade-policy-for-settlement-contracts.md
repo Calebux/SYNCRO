@@ -1,4 +1,4 @@
-# ADR-019: Upgrade Path and Versioning for the Settlement Contracts
+# ADR-020: Upgrade Path and Versioning for the Settlement Contracts
 
 **Status:** Proposed
 **Date:** 2026-09-28

@@ -1,7 +1,7 @@
 /**
  * payment-channel-version.test.ts
  *
- * Version-mismatch refusal for channel state signing (ADR-016, issue #1435).
+ * Version-mismatch refusal for channel state signing (ADR-020, issue #1435).
  *
  * Coverage:
  *  - assertContractVersion accepts the expected version

@@ -48,7 +48,7 @@ export interface PaymentChannelRecord {
 const STORAGE_KEY_PREFIX = 'syncro:channel:';
 
 /**
- * On-chain `interface_version()` expected by the signing path (ADR-016).
+ * On-chain `interface_version()` expected by the signing path (ADR-020).
  * Must match the `interface_version` exported by the deployed
  * payment-channel contract. Bumped only via a governed upgrade.
  */
@@ -190,7 +190,7 @@ export class PaymentChannelService {
     requestHash: string,
     opts?: { contractVersion?: number },
   ): Promise<PaymentChannelRecord> {
-    // ── Contract version gate (ADR-016) ───────────────────────────────────────
+    // ── Contract version gate (ADR-020) ───────────────────────────────────────
     // When the caller has observed the on-chain interface_version, refuse to
     // sign unless it matches EXPECTED_CHANNEL_CONTRACT_VERSION.
     assertContractVersion(
