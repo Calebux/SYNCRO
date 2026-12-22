@@ -307,10 +307,7 @@ const rateLimitPolicySchema = z
 
 const registryReader = new InMemoryAgentRegistryReader();
 const providerStore = new InMemoryProviderStore();
-const scopeEnforcer = new ScopeEnforcer(registryReader, {
-  cacheTtlMs: 5_000,
-  cacheSoftTtlMs: 2_500,
-});
+const scopeEnforcer = new ScopeEnforcer(registryReader);
 const upstreamCaller: UpstreamCaller = {
   async call({ upstreamBaseUrl, method, path, body }) {
     const runtimeFetch = (globalThis as unknown as { fetch?: (...args: any[]) => Promise<any> }).fetch;
