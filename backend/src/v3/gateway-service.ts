@@ -18,7 +18,7 @@ import {
 } from './provider-store';
 import { ReceiptService } from './receipt-service';
 import { AgentRegistryReader, ScopeEnforcer } from './scope-enforcer';
-import { auditProviderPayoutAddressChanged } from '../services/audit-service';
+import { auditProviderPayoutAddressChanged, auditOperatorOverride } from '../services/audit-service';
 import { v3NotificationDispatch } from '../services/v3-notification-dispatch';
 import {
   AgentRegistryGrant,
@@ -267,6 +267,9 @@ export class V3GatewayService {
     const provider = this.providers.readProvider(input.providerId);
     await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress },
       after: { payoutAddress: change.newAddress, challengeId: change.challengeId, status: 'pending', requestedAt: change.requestedAt, coolsDownUntil: change.coolsDownUntil },
     });
@@ -296,6 +299,9 @@ export class V3GatewayService {
     const change = this.providers.cancelPendingPayoutChange(input);
     await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress, status: 'pending' },
       after: { payoutAddress: change.newAddress, status: 'cancelled', cancelledAt: new Date().toISOString() },
     });
@@ -315,6 +321,37 @@ export class V3GatewayService {
   }
 
   /**
+   * Operator-only override (#1971): shorten a pending payout change's
+   * cooling-off window and record who did it. `coolingOffMs` must already be
+   * floored by the caller — this never lengthens an existing window.
+   */
+  async shortenPendingPayoutChangeCoolingOff(input: {
+    changeId: string;
+    coolingOffMs: number;
+    operatorId: string;
+    reason: string;
+    ipAddress?: string;
+    userAgent?: string;
+  }): Promise<PendingPayoutChange> {
+    const beforeCoolsDownUntil = this.providers.getPendingPayoutChangeById(input.changeId)?.coolsDownUntil;
+    const change = this.providers.shortenPendingPayoutChangeCoolingOff({
+      changeId: input.changeId,
+      coolingOffMs: input.coolingOffMs,
+    });
+    await auditOperatorOverride(input.operatorId, {
+      overrideType: 'payout_change_cooling_off_shortened',
+      targetResourceType: 'payout_change',
+      targetResourceId: change.changeId,
+      reason: input.reason,
+      before: beforeCoolsDownUntil ? { coolsDownUntil: beforeCoolsDownUntil } : undefined,
+      after: { coolsDownUntil: change.coolsDownUntil, coolingOffMs: input.coolingOffMs },
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+    });
+    return change;
+  }
+
+  /**
    * Apply a pending payout address change after the cooling-off
    * window. New settlements after this point go to the new address.
    */
@@ -327,8 +364,11 @@ export class V3GatewayService {
     }
     const provider = this.providers.readProvider(input.providerId);
     const appliedProvider = this.providers.applyPendingPayoutChange(input);
-    await auditProviderPayoutAddressChanged(input.providerId, {
+    await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress },
       after: { payoutAddress: change.newAddress, status: 'applied', appliedAt: new Date().toISOString() },
     });
