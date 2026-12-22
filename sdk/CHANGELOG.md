@@ -1,5 +1,26 @@
 # @syncro/sdk Changelog
 
+## 4.0.0
+
+### Major Changes
+
+- da80199: Provider middleware now rejects requests with a 503 (including a retry hint) when metering fails, instead of silently serving free by default. Opting into `failureMode: 'serve-free'` is now explicit, logs a one-time warning per process, and counts served-free requests so providers can see the cost.
+- f9d9809: v3 major release: subscription APIs removed, clean break from previous major.
+  The `@syncro/sdk` package now ships the v3 payments surface only.
+  Subscription CRUD, analytics, notification, and gift-card APIs have been removed.
+  The `@syncro/sdk/v3` sub-path provides the x402 payments API (GatewayClient,
+  createPaidFetch, receipt verification, retry, gateway errors).
+  See `sdk/README.md` for the v3 quickstart and migration notes.
+
+### Minor Changes
+
+- 0214bae: Add a framework-neutral LLM function-calling adapter to `@syncro/sdk/v3`. `toToolDefinition(route)` turns a paid route from a provider manifest into a JSON Schema (draft-07) tool spec with the route's cost in its description, and `executeTool(call, options)` / `createPaidTools(options)` run a model's tool call through `createPaidFetch`, returning failures as tool errors instead of throwing.
+
+### Patch Changes
+
+- Updated dependencies [f9d9809]
+  - @syncro/shared@1.0.1
+
 All notable changes to the SDK are documented here.
 
 Each release notes the minimum compatible backend version (`synchro`). If your backend is older than the listed minimum, upgrade the backend before upgrading the SDK.
