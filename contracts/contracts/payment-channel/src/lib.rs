@@ -221,6 +221,8 @@ pub enum Error {
     NoPendingAdmin = 1624,
     /// The caller is not the nominated pending admin.
     NotPendingAdmin = 1625,
+    /// Arithmetic overflow on a balance field (i128).
+    BalanceOverflow = 1626,
 }
 
 #[contract]
@@ -621,7 +623,7 @@ impl PaymentChannelContract {
         let token_addr = channel.token.clone();
 
         // ── EFFECTS ─────────────────────────────────────────────────────────
-        channel.balance_a += amount;
+        channel.balance_a = channel.balance_a.checked_add(amount).ok_or(Error::BalanceOverflow)?;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
 
         env.events().publish(
@@ -739,8 +741,8 @@ impl PaymentChannelContract {
         syncro_common::ttl::persistent_set(&env, &nonce_key, &true);
 
         // Debit payer, credit counterparty.
-        channel.balance_a -= proof.amount;
-        channel.balance_b += proof.amount;
+        channel.balance_a = channel.balance_a.checked_sub(proof.amount).ok_or(Error::BalanceOverflow)?;
+        channel.balance_b = channel.balance_b.checked_add(proof.amount).ok_or(Error::BalanceOverflow)?;
         channel.sequence += 1;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(proof.channel_id), &channel);
 
@@ -818,7 +820,7 @@ impl PaymentChannelContract {
             if bounty > channel.balance_a {
                 return Err(Error::InsufficientBalance);
             }
-            channel.balance_a -= bounty;
+            channel.balance_a = channel.balance_a.checked_sub(bounty).ok_or(Error::BalanceOverflow)?;
             syncro_common::ttl::persistent_set(&env, &DataKey::WatchtowerBounty(channel_id), &bounty);
             syncro_common::ttl::persistent_set(&env, &DataKey::BountyPaid(channel_id), &false);
             syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
@@ -873,7 +875,7 @@ impl PaymentChannelContract {
         let bounty: i128 = syncro_common::ttl::persistent_get(&env, &DataKey::WatchtowerBounty(channel_id))
             .unwrap_or(0);
         if remaining.is_empty() && bounty > 0 && !paid {
-            channel.balance_a += bounty;
+            channel.balance_a = channel.balance_a.checked_add(bounty).ok_or(Error::BalanceOverflow)?;
             syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
             syncro_common::ttl::persistent_set(&env, &DataKey::WatchtowerBounty(channel_id), &0i128);
         }
