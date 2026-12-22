@@ -570,16 +570,33 @@ router.patch('/providers/:providerId/rate-limit', requireProviderAuth, (req: Req
 });
 
 /**
- * Current degraded posture (#1444): whether the counter store is down, which
- * providers are refusing, and how much unbilled exposure each has spent.
- * This is the endpoint the console reads.
+ * Current degraded posture for the authenticated provider (#1444, #1975).
+ *
+ * Provider-scoped: the caller must present its `x-provider-key`, and the
+ * response carries only its own unbilled-exposure counters — never another
+ * provider's numbers, the platform totals, or the server-side log path. The
+ * shared outage flags (`degraded`, `outageId`, `enteredAt`,
+ * `counterStoreAvailable`) are included so the provider can interpret them.
  */
-router.get('/gateway/degraded', (_req: Request, res: Response) => {
+router.get('/gateway/degraded', authenticateProvider(providerStore), (req: Request, res: Response) => {
+  const providerId = (req as ProviderAuthenticatedRequest).provider?.providerId;
+  if (!providerId) {
+    return res.status(401).json({
+      error: 'Unauthorized',
+      message: 'Provider authentication required',
+    });
+  }
+
+  const snapshot = degradedAdmission.snapshot();
+  const provider = snapshot.providers.find((entry) => entry.providerId === providerId) ?? null;
+
   return res.json({
     data: {
-      ...degradedAdmission.snapshot(),
+      degraded: snapshot.degraded,
+      outageId: snapshot.outageId,
+      enteredAt: snapshot.enteredAt,
       counterStoreAvailable: counterStoreHealth.isAvailable(),
-      logPath: degradedUsageLog.filePath,
+      provider,
     },
   });
 });

@@ -105,15 +105,16 @@ path.
 
 | Surface | What it tells you |
 |---|---|
-| `GET /api/v3/gateway/degraded` | Live posture: `degraded`, `outageId`, `enteredAt`, `counterStoreAvailable`, `logPath`, per-provider `exposureUsed` / `degradedCalls` / `rejectedCalls`, and totals. |
+| `GET /api/v3/gateway/degraded` (auth: `x-provider-key`) | The caller's own posture: `degraded`, `outageId`, `enteredAt`, `counterStoreAvailable`, and its own `exposureUsed` / `degradedCalls` / `rejectedCalls`. Another provider's numbers, the platform totals, and the server log path are never returned (#1975). |
 | `PATCH /api/v3/providers/:id/degraded-mode-policy` | Re-policy a provider while the outage is running. |
 | `X-Meter-Degraded: 1` | Response header on a call served unbilled — the agent can see that the meter it is reading is not authoritative. |
 | `503 GATEWAY_METER_DEGRADED` + `Retry-After: 10` | A refused call, with `reason: fail_closed \| exposure_ceiling`, matching the documented gateway error taxonomy so SDKs retry instead of surfacing a hard failure. |
 
 ## 6. Reconciliation playbook
 
-1. On exit (or before settling an outage still in progress), read the log path
-   from `GET /api/v3/gateway/degraded`.
+1. On exit (or before settling an outage still in progress), locate the log via
+   `$METER_DEGRADED_LOG_PATH` (default `<cwd>/data/metering/degraded-usage.jsonl`)
+   — it is never echoed over the API (#1975).
 2. Deduplicate by `id` (receipt id) — `dedupeDegradedUsage()` in
    `@handsoff/metering` does this for you.
 3. Join each record to its receipt by `receiptId`; anything without a receipt is
