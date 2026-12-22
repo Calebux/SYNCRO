@@ -19,7 +19,7 @@ import type { ProviderAuthenticatedRequest } from '../middleware/provider-auth';
 import { getRequestId } from '../middleware/requestContext';
 import type { RequestWithContext } from '../middleware/requestContext';
 import { ROUTE_UNITS, calculateChargeStroops, roundBillableUnits } from '../v3/pricing';
-import { toProviderView } from '../v3/types';
+import { FxRateProvider, FxRateQuote, toProviderView } from '../v3/types';
 import { resolvePayoutCoolingOffMs } from '../constants/payout';
 
 const degradedModeFields = {
@@ -306,29 +306,15 @@ const paidCallSchema = z.object({
   upstreamMethod: z.string().min(1).default('POST'),
   channelId: z.string().min(1),
   stateNonce: z.number().int().nonnegative(),
-  exchangeRate: z.number().positive().optional().nullable(),
   body: z.unknown().optional(),
 });
-
-/**
- * FX boundary (#1418). The gateway owns the rate; callers never supply it.
- * Returns the rate plus provenance so the receipt can record which rate was
- * used and when it was observed (#1613).
- */
-export interface FxRateQuote {
-  rate: number;
-  source: string;
-  observedAt: string;
-}
-
-export type FxRateProvider = () => Promise<FxRateQuote> | FxRateQuote;
 
 /**
  * Default FX boundary used when no provider is injected. Reads the rate from
  * the gateway's own configuration (rate card / FX oracle), never from the
  * request. Fails closed if no rate is configured.
  */
-export const defaultFxRateProvider: FxRateProvider = () => {
+const defaultFxRateProvider: FxRateProvider = () => {
   const raw = process.env.GATEWAY_FX_RATE;
   const rate = raw === undefined ? NaN : Number(raw);
   if (!Number.isFinite(rate) || rate <= 0) {
@@ -841,6 +827,13 @@ router.post('/gateway/paid', async (req: Request, res: Response) => {
     return res.status(401).json({ error: 'missing x-syncro-agent-id' });
   }
 
+  let fxRateQuote: FxRateQuote;
+  try {
+    fxRateQuote = defaultFxRateProvider();
+  } catch {
+    return res.status(500).json({ error: 'gateway FX rate is not configured' });
+  }
+
   try {
     const result = await service.processPaidCall({
       providerId: parsed.data.providerId,
@@ -849,7 +842,7 @@ router.post('/gateway/paid', async (req: Request, res: Response) => {
       body: parsed.data.body,
       query: req.query as Record<string, unknown>,
       agentId,
-      exchangeRate: parsed.data.exchangeRate,
+      fxRateQuote,
       channelId: parsed.data.channelId,
       stateNonce: parsed.data.stateNonce,
     });

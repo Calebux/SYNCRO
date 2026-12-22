@@ -9,6 +9,7 @@ describe('v3 gateway routes', () => {
   beforeEach(() => {
     process.env.ENABLE_TESTNET_ACTIONS = 'true';
     process.env.STELLAR_NETWORK = 'testnet';
+    process.env.GATEWAY_FX_RATE = '1.25';
     (global as any).fetch = jest.fn().mockResolvedValue({
       status: 200,
       async json() {
@@ -170,6 +171,48 @@ describe('v3 gateway routes', () => {
       const receipt = decodeReceiptHeader(paid.header['x-syncro-receipt']);
       expect(receipt.quantity).toBe(1);
     }
+  });
+
+  it('ignores a caller-supplied exchangeRate and records the gateway-owned rate on the receipt', async () => {
+    const app = buildApp();
+    const { providerId, providerSecret } = await onboardProvider(app);
+    await request(app)
+      .post(`/api/v3/providers/${providerId}/routes`)
+      .set('x-provider-key', providerSecret)
+      .send({
+        pathPattern: '/echo/*',
+        method: 'POST',
+        unit: 'call',
+        priceStroops: 3,
+        quantityExtractor: 'constant:1',
+      })
+      .expect(201);
+
+    await request(app).post('/api/v3/registry/grants').send({
+      agentId: 'agent-a',
+      scopes: ['POST:/echo/*'],
+    }).expect(201);
+
+    // Send a paid call with a caller-supplied exchangeRate — it must be ignored.
+    const paid = await request(app)
+      .post('/api/v3/gateway/paid')
+      .set('x-syncro-agent-id', 'agent-a')
+      .send({
+        providerId,
+        path: '/echo/task',
+        channelId: 'channel-3',
+        stateNonce: 9,
+        exchangeRate: 999,
+      })
+      .expect(200);
+
+    const receipt = decodeReceiptHeader(paid.header['x-syncro-receipt']);
+    // The receipt carries the gateway's rate, not the caller's.
+    expect(receipt.fxRate).toBe(1.25);
+    expect(receipt.fxRate).not.toBe(999);
+    expect(receipt.fxSource).toBe('gateway-config');
+    expect(receipt.fxObservedAt).toBeDefined();
+    expect(typeof receipt.fxObservedAt).toBe('string');
   });
 
   // ── Issue #1617: paid-call failures map to gateway taxonomy codes ──────────

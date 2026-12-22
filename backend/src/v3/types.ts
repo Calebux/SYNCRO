@@ -287,6 +287,19 @@ export class PaidCallRequestError extends Error {
   }
 }
 
+/**
+ * FX boundary (#1418). The gateway owns the rate; callers never supply it.
+ * Carries the rate plus provenance so the receipt can record which rate was
+ * used and when it was observed (#1613).
+ */
+export interface FxRateQuote {
+  rate: number;
+  source: string;
+  observedAt: string;
+}
+
+export type FxRateProvider = () => Promise<FxRateQuote> | FxRateQuote;
+
 export interface PaidReceiptPayload {
   receiptId: string;
   requestHash: string;
@@ -295,7 +308,9 @@ export interface PaidReceiptPayload {
   quantity: number;
   amount: number;
   rateCardVersion: string;
-  exchangeRate: number | null;
+  fxRate: number;
+  fxSource: string;
+  fxObservedAt: string;
   channelId: string;
   stateNonce: number;
   timestamp: string;
