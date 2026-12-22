@@ -48,7 +48,7 @@ describe('shared paid receipt contract', () => {
       quantity: fixture.quantity,
       amount: fixture.amount,
       rateCardVersion: fixture.rateCardVersion,
-      exchangeRate: fixture.exchangeRate,
+      fxRateQuote: { rate: fixture.fxRate, source: fixture.fxSource, observedAt: fixture.fxObservedAt },
       channelId: fixture.channelId,
       stateNonce: fixture.stateNonce,
       requestMethod: 'POST',

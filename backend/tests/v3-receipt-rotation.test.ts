@@ -28,7 +28,7 @@ describe('receipt key rotation (issue #1702)', () => {
     const before = new ReceiptService();
     const receipt = await before.issueReceipt({
       receiptId: 'r1', route: 'GET /x', unit: 'call', quantity: 1, amount: 1,
-      rateCardVersion: 'v1', exchangeRate: null, channelId: 'c1', stateNonce: 1,
+      rateCardVersion: 'v1', fxRateQuote: { rate: 1.0, source: 'gateway-config', observedAt: '2026-10-18T12:00:00.000Z' }, channelId: 'c1', stateNonce: 1,
       requestMethod: 'GET', requestPath: '/x', requestQuery: {},
     });
     expect(receipt.keyId).toBe('key-old-1');
@@ -54,7 +54,7 @@ describe('receipt key rotation (issue #1702)', () => {
     process.env.SYNCRO_RECEIPT_PUBLIC_KEY_PEM = oldKeys.publicPem;
     const receipt = await new ReceiptService().issueReceipt({
       receiptId: 'r2', route: 'GET /x', unit: 'call', quantity: 1, amount: 1,
-      rateCardVersion: 'v1', exchangeRate: null, channelId: 'c1', stateNonce: 1,
+      rateCardVersion: 'v1', fxRateQuote: { rate: 1.0, source: 'gateway-config', observedAt: '2026-10-18T12:00:00.000Z' }, channelId: 'c1', stateNonce: 1,
       requestMethod: 'GET', requestPath: '/x', requestQuery: {},
     });
     process.env.SYNCRO_RECEIPT_REVOKED_KEY_IDS = 'key-old-1';
