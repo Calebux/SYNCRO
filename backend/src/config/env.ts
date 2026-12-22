@@ -93,6 +93,29 @@ export const envSchema = z.object({
   USAGE_SETTLEMENT_MAX_HANDOFF: z.string().default('200'),
   /** Max rows examined per orphan class per scan. */
   USAGE_ORPHAN_SCAN_LIMIT: z.string().default('1000'),
+  /**
+   * Where to write degraded usage records (Issue #1964).
+   *
+   * `postgres` (default) — write to `degraded_usage_log` via Supabase.
+   *   Shared across all instances; survives redeployment.
+   * `file` — write to a local JSONL file at METER_DEGRADED_LOG_PATH.
+   *   Only safe on single-instance deployments with a persistent volume.
+   *   Production boot fails if this is chosen without a non-default path
+   *   (i.e. the path must not be under process.cwd()).
+   */
+  METER_DEGRADED_LOG_BACKEND: z.enum(['postgres', 'file']).default('postgres'),
+  /**
+   * When METER_DEGRADED_LOG_BACKEND=file, the path to write to.
+   * Must point at a mounted persistent volume in production.
+   */
+  METER_DEGRADED_LOG_PATH: z.string().optional(),
+  /**
+   * Stable identifier for this gateway instance (Issue #1964).
+   * Tagged on every degraded usage record so reconciliation can confirm all
+   * instances have written records during an outage.
+   * Defaults to FLY_MACHINE_ID / K8S_POD_NAME / hostname if unset.
+   */
+  INSTANCE_ID: z.string().optional(),
   MERCHANT_CACHE_TTL_MS: z.string().optional(),
   UNSUBSCRIBE_SECRET: z.string().optional(),
   BACKEND_URL: z.string().default('http://localhost:3001'),
@@ -314,6 +337,27 @@ export function validateEnv(): Readonly<BackendEnv> {
     // Reject ENABLE_TESTNET_ACTIONS in production
     if (data.ENABLE_TESTNET_ACTIONS === 'true') {
       prodErrors.push('ENABLE_TESTNET_ACTIONS=true is active');
+    }
+
+    // Reject a file-backed degraded log in production unless an explicit
+    // non-default path is configured (Issue #1964). The default
+    // `data/metering/degraded-usage.jsonl` under process.cwd() is not durable
+    // on a container platform: it is lost on redeploy and each instance writes
+    // its own copy. Operators who genuinely need file-backed logging must
+    // supply a path that points at a mounted persistent volume.
+    if (data.METER_DEGRADED_LOG_BACKEND === 'file') {
+      const explicitPath = data.METER_DEGRADED_LOG_PATH;
+      const isDefaultPath =
+        !explicitPath ||
+        explicitPath.startsWith(process.cwd()) ||
+        explicitPath === 'data/metering/degraded-usage.jsonl';
+      if (isDefaultPath) {
+        prodErrors.push(
+          'METER_DEGRADED_LOG_BACKEND=file requires METER_DEGRADED_LOG_PATH to point at a ' +
+          'mounted persistent volume (not the default path under process.cwd()). ' +
+          'Use METER_DEGRADED_LOG_BACKEND=postgres to write to the shared Postgres table instead.',
+        );
+      }
     }
 
     // Reject DEV_BYPASS_AUTH in production

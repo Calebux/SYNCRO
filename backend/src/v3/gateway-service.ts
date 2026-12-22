@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { Keypair } from '@stellar/stellar-sdk';
 import type { DegradedAdmissionController, DegradedAdmissionDecision } from '../../../packages/metering/src/degraded-admission';
-import type { RateLimiter } from '../../../packages/metering/src/rate-limit';
+import type { RateLimiterLike } from '../../../packages/metering/src/rate-limit';
 import { OverageError } from '../../../packages/metering/src/errors';
 import {
   InMemoryProviderStore,
@@ -207,7 +207,7 @@ export class V3GatewayService {
      * tests; production wiring always supplies one, because "unlimited" is
      * not a default we ship.
      */
-    private readonly rateLimiter?: RateLimiter,
+    private readonly rateLimiter?: RateLimiterLike,
   ) {}
 
   registerProvider(input: RegisterProviderInput): ProviderRegistration {
@@ -494,10 +494,10 @@ export class V3GatewayService {
     //    Retry-After hint: the agent is told to back off, not that it ran out
     //    of funds. Throttled calls consume neither tokens nor the cap.
     // -----------------------------------------------------------------------
-    const rateDecision = this.rateLimiter?.consume(input.agentId, route.routeId) ?? {
+    const rateDecision = await (this.rateLimiter?.consume(input.agentId, route.routeId) ?? Promise.resolve({
       allowed: true,
       retryAfterMs: 0,
-    };
+    }));
     if (!rateDecision.allowed) {
       throw new MeterRateLimitedError(route.scopeKey, rateDecision.retryAfterMs);
     }
