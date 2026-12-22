@@ -1,5 +1,12 @@
 //! # ZK Payment Verifier
 //!
+//! > **v3 status: archived — see ADR-017.**
+//! > This contract is NOT part of the v3 settlement path (payment channels,
+//! > allowances, and the backend channel services never reference it). It
+//! > remains live for the subscription stack only (deploy script, SDK proofs,
+//! > backend privacy endpoints). Do not add new dependents without
+//! > reactivation per ADR-017.
+//!
 //! On-chain payment proof verification for SYNCRO subscription renewals.
 //!
 //! ## What this contract actually guarantees
@@ -75,6 +82,19 @@ impl ZkPaymentVerifier {
     /// Check if a nullifier has already been used.
     pub fn is_nullifier_used(env: Env, nullifier: BytesN<32>) -> bool {
         nullifier::is_used(&env, &nullifier)
+    }
+
+    /// Returns the contract version.
+    /// Incremented when the implementation changes (used for deployments).
+    pub fn version(_env: Env) -> u32 {
+        syncro_contract_common::version(&_env)
+    }
+
+    /// Returns the contract interface version.
+    /// Incremented when public methods or error handling changes.
+    /// Used to detect API mismatches at runtime.
+    pub fn interface_version(_env: Env) -> u32 {
+        syncro_contract_common::interface_version_call(&_env)
     }
 }
 

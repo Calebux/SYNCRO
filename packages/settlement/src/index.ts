@@ -1,4 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from 'crypto';
+import { encodeBalance, decodeBalance } from '@syncro/shared/bigint-balance';
+import type { SignedChannelState } from './types';
+
+export {
+  simulateSettlementBatch,
+  type SettlementDryRunItem,
+  type SettlementDryRunRow,
+  type SettlementDryRunReport,
+} from './dry-run';
 
 export interface MeterWindow {
   channelId: string;
@@ -9,22 +18,6 @@ export interface MeterWindow {
   endTime: number;
   payerBalance: bigint;
   payeeBalance: bigint;
-}
-
-export interface ChannelState {
-  channelId: string;
-  contractAddress: string;
-  contractVersion: string;
-  nonce: number;
-  payerBalance: bigint;
-  payeeBalance: bigint;
-  windowStart: number;
-  windowEnd: number;
-}
-
-export interface SignedChannelState {
-  state: ChannelState;
-  signature: string;
 }
 
 export interface StateStore {
@@ -67,21 +60,21 @@ export class HmacChannelStateSigner implements ChannelStateSigner {
  * contract address are bound into the payload so a state signed for one channel
  * or one contract version cannot be replayed against another.
  */
-export function encodeChannelState(state: ChannelState): string {
+export function encodeChannelState(state: SignedChannelState['state']): string {
   return [
     'v3-channel-state',
     state.contractVersion,
     state.contractAddress,
     state.channelId,
-    state.nonce.toString(),
-    state.payerBalance.toString(),
-    state.payeeBalance.toString(),
-    state.windowStart.toString(),
-    state.windowEnd.toString(),
+    String(state.nonce),
+    encodeBalance(state.payerBalance),
+    encodeBalance(state.payeeBalance),
+    String(state.windowStart),
+    String(state.windowEnd),
   ].join('|');
 }
 
-export function channelStateDigest(state: ChannelState): string {
+export function channelStateDigest(state: SignedChannelState['state']): string {
   return createHash('sha256').update(encodeChannelState(state)).digest('hex');
 }
 
@@ -94,7 +87,7 @@ export function constructChannelState(
   window: MeterWindow,
   contractVersion: string,
   previous?: SignedChannelState,
-): ChannelState {
+): SignedChannelState['state'] {
   if (window.endTime < window.startTime) {
     throw new Error('meter window is not closed');
   }
@@ -137,7 +130,7 @@ export function constructChannelState(
  * version for replay protection.
  */
 export function signChannelState(
-  state: ChannelState,
+  state: SignedChannelState['state'],
   signer: ChannelStateSigner,
 ): SignedChannelState {
   const signature = signer.sign(encodeChannelState(state));
@@ -237,98 +230,41 @@ export interface BatchingPolicy {
  * economically clear.
  */
 export function defaultBatchingPolicy(costs: GasCostModel = MEASURED_GAS_COSTS): BatchingPolicy {
-  const valueThreshold = deriveDefaultValueThreshold(costs);
+  const threshold = deriveDefaultValueThreshold(costs);
   return {
-    valueThreshold,
+    valueThreshold: threshold,
     maxIntervalMs: 60 * 60 * 1000,
     capApproachRatio: 0.9,
-    exposureCeiling: valueThreshold,
+    exposureCeiling: threshold,
   };
 }
 
-/**
- * Per-channel policy registry. Thresholds are configurable per channel so a
- * high-volume channel and a small one can use different policies.
- */
-export class BatchingPolicyRegistry {
-  private readonly policies = new Map<string, BatchingPolicy>();
-
-  constructor(private readonly fallback: BatchingPolicy = defaultBatchingPolicy()) {}
-
-  set(channelId: string, policy: BatchingPolicy): void {
-    this.policies.set(channelId, policy);
-  }
-
-  get(channelId: string): BatchingPolicy {
-    return this.policies.get(channelId) ?? this.fallback;
-  }
-}
-
-/** Inputs describing the current unsettled state of a channel. */
 export interface BatchingContext {
   channelId: string;
-  /** Value accumulated since the last submission, in wei. */
   accumulatedValue: bigint;
-  /** Time since the last submission, in ms. */
   elapsedMs: number;
-  /** Current channel cap, in wei. */
   channelCap: bigint;
-  /** Value already committed on-chain for the channel, in wei. */
   committedValue: bigint;
-  /** Whether the channel is approaching exhaustion. */
-  channelExhausted?: boolean;
-  /** Operator-forced flush. */
   forceFlush?: boolean;
 }
 
-export type SubmissionTrigger =
-  | 'value-threshold'
-  | 'max-interval'
-  | 'cap-approach'
-  | 'channel-exhaustion'
-  | 'exposure-ceiling'
-  | 'operator-forced';
-
 export interface SubmissionDecision {
   submit: boolean;
-  triggers: SubmissionTrigger[];
+  triggers: string[];
 }
 
-/**
- * Decide whether to touch the chain for a channel. A submission is triggered by
- * any of: an accumulated-value threshold, a maximum interval, an approaching
- * cap or channel exhaustion, an operator-forced flush, or the exposure ceiling
- * being reached. The exposure ceiling always forces a submission so unsettled
- * value never exceeds the configured ceiling.
- */
-export function shouldSubmit(
-  context: BatchingContext,
-  policy: BatchingPolicy,
-): SubmissionDecision {
-  const triggers: SubmissionTrigger[] = [];
-
-  if (context.forceFlush) {
-    triggers.push('operator-forced');
+/** Decide whether channel exposure warrants a settlement submission. */
+export function shouldSubmit(context: BatchingContext, policy: BatchingPolicy): SubmissionDecision {
+  const triggers: string[] = [];
+  if (context.forceFlush) triggers.push('operator-forced');
+  if (context.accumulatedValue >= policy.valueThreshold) triggers.push('value-threshold');
+  if (context.elapsedMs >= policy.maxIntervalMs) triggers.push('max-interval');
+  if (context.accumulatedValue >= policy.exposureCeiling) triggers.push('exposure-ceiling');
+  if (context.channelCap > 0n) {
+    const ratioBasisPoints = BigInt(Math.round(policy.capApproachRatio * 10_000));
+    if ((context.committedValue + context.accumulatedValue) * 10_000n >= context.channelCap * ratioBasisPoints) {
+      triggers.push('cap-approach');
+    }
   }
-  if (context.accumulatedValue >= policy.valueThreshold) {
-    triggers.push('value-threshold');
-  }
-  if (context.elapsedMs >= policy.maxIntervalMs) {
-    triggers.push('max-interval');
-  }
-  if (context.channelExhausted) {
-    triggers.push('channel-exhaustion');
-  }
-  if (
-    context.channelCap > 0n &&
-    context.committedValue + context.accumulatedValue >=
-      (context.channelCap * BigInt(Math.round(policy.capApproachRatio * 100))) / 100n
-  ) {
-    triggers.push('cap-approach');
-  }
-  if (context.accumulatedValue >= policy.exposureCeiling) {
-    triggers.push('exposure-ceiling');
-  }
-
   return { submit: triggers.length > 0, triggers };
 }

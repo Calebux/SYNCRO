@@ -9,7 +9,7 @@ import {
 } from './payment-challenge-service';
 import { spendCapService } from './spend-cap-service';
 import { unitEconomicsService } from './unit-economics-service';
-import { agentConsoleService } from '../../v3/agent-console-service';
+import { AgentConsoleError, agentConsoleService } from '../../v3/agent-console-service';
 import {
   MeteredRouteConfig,
   meteredRouteRegistry,
@@ -17,6 +17,8 @@ import {
   ResponseExtractionContext,
   QuantityExtractor,
 } from './metering-units';
+import { meterUsageLedgerService } from '../usage/meter-usage-ledger';
+import { receiptService } from '../../v3/receipt-runtime';
 
 export interface UpstreamProvider {
   name: string;
@@ -41,16 +43,25 @@ export interface ReservationRecord {
 export class MeterReservationTracker {
   private reservations = new Map<string, ReservationRecord>();
 
+  /**
+   * Track an in-flight reservation.
+   *
+   * `reservationId` is optional: when the durable ledger already minted an id
+   * for this call, passing it keeps a single identity across the in-memory
+   * tracker and `meter_usage_ledger`, so a crash is traceable from one side to
+   * the other.
+   */
   reserve(
     agentId: string,
     route: string,
     priceUpperBound: number,
     unitName: string = 'calls',
-    reservationBound: number = 1
+    reservationBound: number = 1,
+    reservationId?: string,
   ): string {
-    const reservationId = `res_${crypto.randomBytes(8).toString('hex')}`;
-    this.reservations.set(reservationId, {
-      reservationId,
+    const id = reservationId ?? `res_${crypto.randomBytes(8).toString('hex')}`;
+    this.reservations.set(id, {
+      reservationId: id,
       agentId,
       route,
       priceUpperBound,
@@ -59,7 +70,7 @@ export class MeterReservationTracker {
       reservedAt: Date.now(),
       status: 'reserved',
     });
-    return reservationId;
+    return id;
   }
 
   commit(
@@ -112,6 +123,7 @@ export interface RoutePlan {
   path: string;
   unitName: string;
   unitPrice: number;
+  settlementAsset: string;
   reservationBound: number;
   priceUpperBound: number;
   actualPrice: number;
@@ -157,10 +169,23 @@ export function createGatewayLifecycle() {
 
       if (!apiKey) {
         // Return 402 actionable challenge if unfunded / unauthenticated
+        const routeId = req.path.split('/').filter(Boolean).pop() ?? 'proxy';
+        const routeConfig = meteredRouteRegistry.getRouteConfig(`/api/v3/gateway/${routeId}`);
+        const amount = Math.round(routeConfig.reservationBound * routeConfig.unitPrice * 100) / 100;
+        const contract = process.env.SOROBAN_CONTRACT_ADDRESS;
+        if (!contract) {
+          return res.status(503).json({
+            error: 'Payment challenge unavailable',
+            message: 'No payment contract is configured for this network',
+          });
+        }
         const { challenge, headerValue } = generatePaymentChallenge({
-          amount: '100',
-          rate: '100',
-        });
+          settlementAsset: routeConfig.settlementAsset,
+          amount: String(amount),
+          rate: String(routeConfig.unitPrice),
+          contract,
+          chain: `stellar:${process.env.STELLAR_NETWORK ?? 'testnet'}`,
+        }, (message) => receiptService.signMessage(message));
         res.setHeader('PAYMENT-REQUIRED', headerValue);
         return res.status(402).json({
           error: 'Payment required: unauthenticated or unfunded agent request',
@@ -184,13 +209,14 @@ export function createGatewayLifecycle() {
     // 2. Resolve Route and Price using Unit Definition
     resolveRouteAndPrice: async (req: GatewayRequest, res: Response, next: NextFunction) => {
       const ctx = req.gatewayCtx!;
-      const routeConfig = meteredRouteRegistry.getRouteConfig(req.path);
+      const routeConfig = meteredRouteRegistry.getRouteConfig(req.originalUrl.split('?')[0]);
       const priceUpperBound = Math.round(routeConfig.reservationBound * routeConfig.unitPrice * 100) / 100;
 
       ctx.routePlan = {
         path: routeConfig.path,
         unitName: routeConfig.unitName,
         unitPrice: routeConfig.unitPrice,
+        settlementAsset: routeConfig.settlementAsset,
         reservationBound: routeConfig.reservationBound,
         priceUpperBound,
         actualPrice: priceUpperBound, // initial upper bound estimate
@@ -246,6 +272,20 @@ export function createGatewayLifecycle() {
           reason: capCheck.reason,
         });
       }
+      // 4b. Principal aggregate: optional principal-wide daily limit across
+      // all agents. Rejects with the distinct `principal_daily_cap_exceeded`
+      // code when the principal total would be exceeded (#1701).
+      try {
+        agentConsoleService.checkPrincipalAdmission(
+          ctx.identity!.agentId,
+          ctx.routePlan!.priceUpperBound,
+        );
+      } catch (error) {
+        if (error instanceof AgentConsoleError && error.code === 'principal_daily_cap_exceeded') {
+          return res.status(error.status).json({ error: error.code, message: error.message });
+        }
+        throw error;
+      }
       next();
     },
 
@@ -255,9 +295,20 @@ export function createGatewayLifecycle() {
       const paymentSignatureHeader = req.headers['payment-signature'] as string;
 
       if (!paymentSignatureHeader) {
+        const contract = process.env.SOROBAN_CONTRACT_ADDRESS;
+        if (!contract) {
+          return res.status(503).json({
+            error: 'Payment challenge unavailable',
+            message: 'No payment contract is configured for this network',
+          });
+        }
         const { challenge, headerValue } = generatePaymentChallenge({
           amount: String(ctx.routePlan!.priceUpperBound),
-        });
+          settlementAsset: ctx.routePlan!.settlementAsset,
+          rate: String(ctx.routePlan!.unitPrice),
+          contract,
+          chain: `stellar:${process.env.STELLAR_NETWORK ?? 'testnet'}`,
+        }, (message) => receiptService.signMessage(message));
         res.setHeader('PAYMENT-REQUIRED', headerValue);
         return res.status(402).json({
           error: 'Payment required: Please provide PAYMENT-SIGNATURE header with valid channel state proof',
@@ -295,14 +346,42 @@ export function createGatewayLifecycle() {
     },
 
     // 6. Reserve at Meter (strictly AFTER admission passes!)
+    //
+    // The reservation is written durably before the upstream is called, so a
+    // crash between here and commit leaves a record that the reconciliation
+    // job can classify rather than an invisible hole.
     reserveMeter: async (req: GatewayRequest, res: Response, next: NextFunction) => {
       const ctx = req.gatewayCtx!;
+
+      const ledgerReservation = await meterUsageLedgerService.reserve({
+        agentId: ctx.identity!.agentId,
+        route: ctx.routePlan!.path,
+        unitName: ctx.routePlan!.unitName,
+        reservedUnits: ctx.routePlan!.reservationBound,
+        reservedAmount: ctx.routePlan!.priceUpperBound,
+        unitPrice: ctx.routePlan!.unitPrice,
+      });
+
+      // Fail closed: serving usage we cannot account for is the exact gap this
+      // reconciliation exists to close, so refuse rather than create one.
+      if (!ledgerReservation.persisted) {
+        logger.error('[Gateway] Refusing request — meter reservation could not be persisted', {
+          agentId: ctx.identity!.agentId,
+          route: ctx.routePlan!.path,
+        });
+        return res.status(503).json({
+          error: 'Metering unavailable — request not accepted',
+          code: 'METER_RESERVATION_UNAVAILABLE',
+        });
+      }
+
       const reservationId = reservationTracker.reserve(
         ctx.identity!.agentId,
         ctx.routePlan!.path,
         ctx.routePlan!.priceUpperBound,
         ctx.routePlan!.unitName,
-        ctx.routePlan!.reservationBound
+        ctx.routePlan!.reservationBound,
+        ledgerReservation.reservationId,
       );
       ctx.reservationId = reservationId;
 
@@ -312,6 +391,16 @@ export function createGatewayLifecycle() {
           const resRecord = reservationTracker.get(ctx.reservationId);
           if (resRecord && resRecord.status === 'reserved') {
             reservationTracker.release(ctx.reservationId, 'Client disconnected prematurely');
+            // Persist the release too, otherwise this is indistinguishable from
+            // a crash once the TTL elapses.
+            meterUsageLedgerService
+              .release(ctx.reservationId, 'Client disconnected prematurely')
+              .catch((err) =>
+                logger.error('[Gateway] Failed to persist reservation release on disconnect', {
+                  reservationId: ctx.reservationId,
+                  error: err instanceof Error ? err.message : String(err),
+                }),
+              );
           }
         }
       });
@@ -345,6 +434,10 @@ export function createGatewayLifecycle() {
           const verifiedHash = (ctx as any).verifiedRequestHash;
           if (verifiedHash && postVerificationHash !== verifiedHash) {
             reservationTracker.release(reservationId, 'Proxy integrity check failed: Request altered after proof verification');
+            await meterUsageLedgerService.release(
+              reservationId,
+              'Proxy integrity check failed: Request altered after proof verification',
+            );
             return res.status(400).json({
               error: 'Proxy integrity violation: Request body or path was altered after payment proof verification',
             });
@@ -389,6 +482,7 @@ export function createGatewayLifecycle() {
             path: ctx.routePlan!.path,
             unitName: ctx.routePlan!.unitName,
             unitPrice: ctx.routePlan!.unitPrice,
+            settlementAsset: ctx.routePlan!.settlementAsset,
             reservationBound: ctx.routePlan!.reservationBound,
             requiredScope: ctx.routePlan!.requiredScope,
             providerId: ctx.routePlan!.providerId,
@@ -409,6 +503,24 @@ export function createGatewayLifecycle() {
           reservationTracker.commit(reservationId, actualUsage, actualUnits, fallbackUsed);
           spendCapService.consumeLocal(ctx.identity!.agentId, actualUsage);
           agentConsoleService.recordPresentedSpend(ctx.identity!.agentId, actualUsage);
+
+          // Record the usage durably. If the meter is degraded or this write
+          // fails, the usage is queued in degraded_usage_log and replayed by
+          // the daily reconciliation job — it is never silently dropped.
+          const ledgerCommit = await meterUsageLedgerService.commit({
+            reservationId,
+            actualUnits,
+            actualAmount: actualUsage,
+            fallbackUsed,
+            unitPrice: ctx.routePlan!.unitPrice,
+          });
+          if (!ledgerCommit.metered && !ledgerCommit.queuedForReplay) {
+            logger.error('[Gateway] Served usage could not be recorded for reconciliation', {
+              reservationId,
+              agentId: ctx.identity!.agentId,
+              amount: actualUsage,
+            });
+          }
 
           // Generate Receipt with unit metadata
           const requestHash = postVerificationHash;
@@ -431,7 +543,9 @@ export function createGatewayLifecycle() {
           });
         } catch (err: any) {
           // Guarantee reservation is released on ANY error/exception path!
-          reservationTracker.release(reservationId, `Upstream call failed: ${err.message}`);
+          const releaseReason = `Upstream call failed: ${err.message}`;
+          reservationTracker.release(reservationId, releaseReason);
+          await meterUsageLedgerService.release(reservationId, releaseReason);
           return res.status(502).json({
             error: `Upstream gateway error: ${err.message}`,
             reservationReleased: true,

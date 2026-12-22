@@ -78,8 +78,12 @@ import { scheduleAutoResume, stopAutoResume } from './jobs/auto-resume';
 import { startSettlementBatchJob, stopSettlementBatchJob } from './jobs/settlement-batch-job';
 import { startStealthScanJob } from './jobs/stealth-scan-job';
 import { startChannelMonitorJob } from './jobs/channel-monitor-job';
+import { startUsageRetentionJob } from './jobs/usage-retention-job';
+import { startProviderUsageEventsJob } from './jobs/provider-usage-events-job';
 import { startChannelSettlementJob, stopChannelSettlementJob } from './jobs/channel-settlement-job';
 import { startSettlementReconciliationJob, stopSettlementReconciliationJob } from './jobs/settlement-reconciliation-job';
+import { startSettlementSignerBalanceJob, stopSettlementSignerBalanceJob } from './jobs/settlement-signer-balance-job';
+import { startUsageReconciliationJob, stopUsageReconciliationJob } from './jobs/usage-reconciliation-job';
 import { startJobAlertMonitor, stopJobAlertMonitor } from './jobs/job-alert-monitor';
 import { startWebhookRetryJob, stopWebhookRetryJob } from './jobs/webhook-retry-job';
 import { startPaidCallAlertJob, stopPaidCallAlertJob } from './jobs/paid-call-alert-job';
@@ -105,10 +109,13 @@ import { errorHandler } from './middleware/errorHandler';
 import { swaggerSpec } from './swagger';
 import privacyMetricsAdminRoutes from './routes/admin/privacy-metrics';
 import agentKeyCompromiseAdminRoutes from './routes/admin/agent-key-compromise';
+import payoutChangeCoolingOffAdminRoutes from './routes/admin/payout-change-cooling-off';
 import metricsRoutes from './routes/metrics';
 import analyticsV3Routes from './routes/analytics-v3';
 import v3GatewayRoutes from './routes/v3/gateway';
+import v3ExtAuthzRoutes from './routes/v3/ext-authz';
 import v3ProviderRoutes from './routes/v3-gateway';
+import receiptKeysRoutes from './routes/v3/receipt-keys';
 
 
 const app = express();
@@ -274,7 +281,10 @@ app.get('/api/docs.json', (_req, res) => {
 app.use('/api/v1', v1Router);
 app.use('/api/v2', v2Router);
 app.use('/api/v3/gateway', v3GatewayRoutes);
+app.use('/api/v3/ext-authz', v3ExtAuthzRoutes);
 app.use('/api/v3', v3ProviderRoutes);
+app.use('/.well-known/syncro-receipt-keys', receiptKeysRoutes);
+app.use('/api/v3/receipt-keys', receiptKeysRoutes);
 
 // API Routes
 app.use('/api/keys', apiKeysRoutes);
@@ -320,6 +330,7 @@ app.use('/api/admin/deletions', adminDeletionsRoutes);
 app.use('/api/admin/agent-wallets', createAdminLimiter(), agentWalletsRoutes);
 app.use('/api/admin', privacyMetricsAdminRoutes);
 app.use('/api/admin/agent-keys', createAdminLimiter(), agentKeyCompromiseAdminRoutes);
+app.use('/api/admin/payout-changes', createAdminLimiter(), payoutChangeCoolingOffAdminRoutes);
 
 
 app.get('/api/admin/metrics/subscriptions', createAdminLimiter(), adminAuth, async (req, res) => {
@@ -687,8 +698,12 @@ const server = app.listen(PORT, async () => {
   startSettlementBatchJob();
   startStealthScanJob();
   startChannelMonitorJob();
+  startUsageRetentionJob();
+  startProviderUsageEventsJob();
   startChannelSettlementJob();
   startSettlementReconciliationJob();
+  startSettlementSignerBalanceJob();
+  startUsageReconciliationJob();
   startJobAlertMonitor();
   startWebhookRetryJob();
   startPaidCallAlertJob();
@@ -706,6 +721,8 @@ registerGracefulShutdown(server, {
     stopSettlementBatchJob();
     stopChannelSettlementJob();
     stopSettlementReconciliationJob();
+    stopSettlementSignerBalanceJob();
+    stopUsageReconciliationJob();
     stopJobAlertMonitor();
     stopWebhookRetryJob();
     stopPaidCallAlertJob();

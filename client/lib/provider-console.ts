@@ -10,6 +10,7 @@ export type SettlementStatus = 'settled' | 'unsettled' | 'in_dispute';
 
 export interface ProviderRegistration {
   providerId: string;
+  providerSecret?: string;
   identity: string;
   payoutAddress: string;
   upstreamBaseUrl: string;
@@ -21,6 +22,18 @@ export interface ProviderRegistration {
   updatedAt: string;
 }
 
+export interface PendingPayoutChange {
+  changeId: string;
+  providerId: string;
+  oldAddress: string;
+  newAddress: string;
+  challengeId: string;
+  requestedBy: string;
+  requestedAt: string;
+  coolsDownUntil: string;
+  status: 'pending' | 'applied' | 'cancelled';
+}
+
 export interface RateCardVersion {
   versionId: string;
   providerId: string;
@@ -28,6 +41,9 @@ export interface RateCardVersion {
   sequence: number;
   label: string;
   price: number;
+  priceStroops?: number;
+  freeUnits?: number;
+  tiers?: { upToUnits: number | null; priceStroops: number }[];
   unit: string;
   quantityExtractor: string;
   pathPattern: string;
@@ -43,6 +59,9 @@ export interface ProviderRoute {
   method: string;
   unit: string;
   price: number;
+  priceStroops?: number;
+  freeUnits?: number;
+  tiers?: { upToUnits: number | null; priceStroops: number }[];
   quantityExtractor: string;
   scopeKey: string;
   createdAt: string;
@@ -65,6 +84,8 @@ export interface ProviderSettlement {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
+  /** Missing on historical records created before agent attribution was added. */
+  agentId?: string;
 }
 
 export interface ProviderRevenue {
@@ -79,6 +100,25 @@ export interface ProviderConsoleSnapshot {
   rateCards: RateCardVersion[];
   settlements: ProviderSettlement[];
   revenue: ProviderRevenue;
+}
+
+export interface PricingSimulationInput {
+  routeId: string;
+  source: 'historical' | 'hypothetical';
+  priceStroops: number;
+  freeUnits: number;
+  tiers?: { upToUnits: number | null; priceStroops: number }[];
+  platformFeeBps: number;
+  traffic?: { agentId: string; calls: number; unitsPerCall: number }[];
+}
+
+export interface PricingSimulationResult {
+  source: 'historical' | 'hypothetical';
+  feeRateBps: number;
+  feeIsEstimate: boolean;
+  currentRateCardVersion: string;
+  rows: { agentId: string; calls: number; draftGrossStroops: number; draftPlatformFeeStroops: number; draftProviderNetStroops: number; currentGrossStroops: number; differenceStroops: number }[];
+  totals: { calls: number; draftGrossStroops: number; draftPlatformFeeStroops: number; draftProviderNetStroops: number; currentGrossStroops: number; differenceStroops: number };
 }
 
 export interface RegisterProviderInput {
@@ -98,12 +138,50 @@ export interface RouteDraft {
 }
 
 export const PROVIDER_SESSION_KEY = 'syncro.providerConsole.providerId';
+export const PROVIDER_SECRET_SESSION_KEY = 'syncro.providerConsole.providerSecret';
 
 export const RATE_CARD_NON_RETROACTIVE_NOTICE =
   'Price changes are not retroactive. Each version applies only to calls metered on or after its effective time. Calls already metered keep the version that was in force then.';
 
 export const SEPARATE_REVENUE_NOTICE =
   'Settled, unsettled, and in-dispute amounts are shown separately and are not combined into one figure.';
+
+export const PAYOUT_CHANGE_COOLING_OFF_MS = 30_000;
+
+export interface PayoutChange {
+  previousAddress: string;
+  newAddress: string;
+  startedAt: number;
+}
+
+export interface PayoutChangeCountdown {
+  elapsedMs: number;
+  remainingMs: number;
+  complete: boolean;
+  label: string;
+}
+
+/**
+ * Count down a pending payout change. The new address is applied immediately
+ * (and left unverified) but the provider has a cooling-off window to cancel and
+ * get the previous address back before ownership is proven with a signature.
+ */
+export function payoutChangeCountdown(
+  change: PayoutChange,
+  now: number,
+  coolingOffMs: number = PAYOUT_CHANGE_COOLING_OFF_MS,
+): PayoutChangeCountdown {
+  const elapsedMs = Math.max(0, now - change.startedAt);
+  const remainingMs = Math.max(0, coolingOffMs - elapsedMs);
+  const complete = remainingMs === 0;
+  const seconds = Math.ceil(remainingMs / 1000);
+  return {
+    elapsedMs,
+    remainingMs,
+    complete,
+    label: complete ? 'Cooling-off complete' : `Cooling-off: ${seconds}s remaining`,
+  };
+}
 
 export class ProviderConsoleError extends Error {
   readonly status: number;
@@ -155,10 +233,12 @@ function errorMessage(body: unknown): string {
 }
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const providerKey = typeof window !== 'undefined' ? window.sessionStorage.getItem(PROVIDER_SECRET_SESSION_KEY) : null;
   const response = await fetch(`${apiBase()}${path}`, {
     ...init,
     headers: {
       'content-type': 'application/json',
+      ...(providerKey ? { 'x-provider-key': providerKey } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -174,9 +254,13 @@ export interface ProviderConsoleClient {
   updatePayoutAddress(providerId: string, payoutAddress: string): Promise<ProviderRegistration>;
   createPayoutChallenge(providerId: string): Promise<{ challenge: string }>;
   verifyPayout(providerId: string, signature: string): Promise<ProviderRegistration>;
+  createPayoutChange(providerId: string, input: { challengeId: string; newAddress: string }): Promise<{ changeId: string; oldAddress: string; newAddress: string; status: string; coolsDownUntil: string }>;
+  cancelPayoutChange(providerId: string, changeId: string): Promise<{ changeId: string; status: string }>;
+  applyPayoutChange(providerId: string, changeId: string): Promise<ProviderRegistration>;
   registerRoute(providerId: string, input: RouteDraft): Promise<ProviderRoute>;
   reviseRoute(providerId: string, routeId: string, input: Partial<RouteDraft>): Promise<{ route: ProviderRoute; version: RateCardVersion }>;
   loadConsole(providerId: string): Promise<ProviderConsoleSnapshot>;
+  simulatePricing(providerId: string, input: PricingSimulationInput): Promise<PricingSimulationResult>;
 }
 
 export const providerConsoleClient: ProviderConsoleClient = {
@@ -204,6 +288,25 @@ export const providerConsoleClient: ProviderConsoleClient = {
       body: JSON.stringify({ signature }),
     });
   },
+  createPayoutChange(providerId, input) {
+    return request<{ changeId: string; oldAddress: string; newAddress: string; status: string; coolsDownUntil: string }>(
+      `/api/v3/providers/${providerId}/payout-change`, {
+      method: 'POST',
+      body: JSON.stringify(input),
+    });
+  },
+  cancelPayoutChange(providerId, changeId) {
+    return request<{ changeId: string; status: string }>(
+      `/api/v3/providers/${providerId}/payout-change/${changeId}/cancel`, {
+      method: 'POST',
+    });
+  },
+  applyPayoutChange(providerId, changeId) {
+    return request<ProviderRegistration>(
+      `/api/v3/providers/${providerId}/payout-change/${changeId}/apply`, {
+      method: 'POST',
+    });
+  },
   registerRoute(providerId, input) {
     return request<ProviderRoute>(`/api/v3/providers/${providerId}/routes`, {
       method: 'POST',
@@ -218,6 +321,9 @@ export const providerConsoleClient: ProviderConsoleClient = {
         body: JSON.stringify(input),
       },
     );
+  },
+  simulatePricing(providerId, input) {
+    return request<PricingSimulationResult>(`/api/v3/providers/${providerId}/pricing-simulator`, { method: 'POST', body: JSON.stringify(input) });
   },
   async loadConsole(providerId) {
     const [provider, routes, rateCards, settlements, revenue] = await Promise.all([
