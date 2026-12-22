@@ -8,6 +8,8 @@ import {
   UpstreamProvider,
 } from '../../services/v3/gateway-lifecycle';
 import {
+  NonceStore,
+  PROOF_FRESHNESS_WINDOW_MS,
   generatePaymentChallenge,
   parsePaymentProof,
   verifyPaymentProof,
@@ -36,8 +38,20 @@ export interface V3GatewayRouterDeps {
   providers?: ProviderDirectory;
 }
 
-/** Challenge shape the owning provider must sign to read its economics. */
+/**
+ * Challenge shape the owning provider must sign to read its economics:
+ * `syncro-provider-economics:<providerId>:<issuedAtMs>:<nonce>`. The timestamp
+ * bounds how long a captured signature is useful and the nonce makes each
+ * challenge single-use, so a leaked header pair cannot be replayed (#1976).
+ */
 const ECONOMICS_CHALLENGE_PREFIX = 'syncro-provider-economics:';
+
+/**
+ * Single-use ledger for economics challenges. A nonce is recorded only after
+ * its signature verifies, so the same signed challenge can never authorize a
+ * second read (#1976). Exported so tests can reset the process-wide state.
+ */
+export const economicsChallengeNonceStore = new NonceStore();
 
 /**
  * `targetPrice` must be a single, finite, positive number. `Number(x)` alone
@@ -116,6 +130,29 @@ function makeEconomicsAuthorizer(providers: ProviderDirectory) {
         return;
       }
 
+      // Parse `<issuedAtMs>:<nonce>` from the challenge suffix. The provider
+      // must have signed a fresh, uniquely-identified challenge, otherwise a
+      // captured header pair would be replayable forever (#1976).
+      const suffix = challenge.slice(`${ECONOMICS_CHALLENGE_PREFIX}${providerId}:`.length);
+      const separator = suffix.indexOf(':');
+      const issuedAtMs = separator > 0 ? Number(suffix.slice(0, separator)) : NaN;
+      const nonce = separator > 0 ? suffix.slice(separator + 1) : '';
+      if (!Number.isFinite(issuedAtMs) || nonce.length === 0) {
+        res.status(403).json({ error: 'Forbidden', message: 'Challenge is malformed' });
+        return;
+      }
+
+      const age = Date.now() - issuedAtMs;
+      if (age > PROOF_FRESHNESS_WINDOW_MS || age < -PROOF_FRESHNESS_WINDOW_MS) {
+        res.status(403).json({ error: 'Forbidden', message: 'Challenge has expired' });
+        return;
+      }
+
+      if (economicsChallengeNonceStore.has(nonce)) {
+        res.status(403).json({ error: 'Forbidden', message: 'Challenge has already been used' });
+        return;
+      }
+
       const payoutAddress = providers.payoutAddressOf(providerId);
       if (!payoutAddress) {
         res.status(404).json({ error: 'Not Found', message: 'Provider not found' });
@@ -136,6 +173,10 @@ function makeEconomicsAuthorizer(providers: ProviderDirectory) {
         res.status(403).json({ error: 'Forbidden', message: 'Invalid provider signature' });
         return;
       }
+
+      // Only burn the nonce once the signature checks out, so an attacker
+      // cannot pre-empt a legitimate challenge by replaying it unsigned.
+      economicsChallengeNonceStore.record(nonce, providerId);
 
       next();
     } catch (error) {
