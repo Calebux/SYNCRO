@@ -184,7 +184,7 @@ fn over_withdrawal_via_negative_watchtower_state_rejected() {
     client.initiate_close(&cid, &90, &10, &1, &depositor);
     let result =
         client.try_watchtower_submit(&cid, &watchtower, &-1, &101, &2, &depositor, &counterparty);
-    assert_eq!(result, Err(Ok(Error::InvalidAmount)));
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
     let _ = TokenClient::new(&env, &sac.address());
 }
 

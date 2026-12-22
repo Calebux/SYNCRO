@@ -418,6 +418,103 @@ proptest! {
         }
     }
 
+    /// Issue #1943: over a generated mix of `top_up`, `submit_state`,
+    /// `initiate_close`, `dispute` and `finalize`, the two balances must always
+    /// sum to the channel's total escrow, and neither may go negative.
+    /// Checked after every step.
+    #[test]
+    fn fuzz_full_lifecycle_conserves_balance(
+        initial in 100i128..=1_000_000i128,
+        ops in prop::collection::vec(0u8..=4u8, 1..=10),
+    ) {
+        let (env, client, depositor, counterparty, _admin, token) = fuzz_setup();
+        let channel_id = client.open_channel(&depositor, &counterparty, &token, &initial, &W);
+
+        let mut deposited = initial;
+        let mut sequence = 0u64;
+
+        for op in &ops {
+            match op {
+                0 => {
+                    // top-up
+                    let amount = (deposited / 10).max(1);
+                    client.top_up(&channel_id, &amount, &depositor);
+                    deposited = deposited.saturating_add(amount);
+                }
+                1 => {
+                    // submit_state
+                    if deposited > 0 {
+                        sequence += 1;
+                        let to_b = (deposited / 3).max(1);
+                        client.submit_state(
+                            &channel_id,
+                            &(deposited - to_b),
+                            &to_b,
+                            &sequence,
+                            &depositor,
+                            &counterparty,
+                        );
+                    }
+                }
+                2 => {
+                    // initiate_close
+                    if deposited > 0 && sequence > 0 {
+                        sequence += 1;
+                        let to_b = (deposited / 3).max(1);
+                        client.initiate_close(
+                            &channel_id,
+                            &(deposited - to_b),
+                            &to_b,
+                            &sequence,
+                            &depositor,
+                        );
+                    }
+                }
+                3 => {
+                    // dispute — only valid while closing
+                    let ch = client.get_channel(&channel_id).unwrap();
+                    if ch.state == ChannelState::Closing && deposited > 0 {
+                        sequence += 1;
+                        let to_b = (deposited / 4).max(1);
+                        client.dispute(
+                            &channel_id,
+                            &(deposited - to_b),
+                            &to_b,
+                            &sequence,
+                            &depositor,
+                            &counterparty,
+                        );
+                    }
+                }
+                4 => {
+                    // finalize — only valid after deadline
+                    let ch = client.get_channel(&channel_id).unwrap();
+                    if (ch.state == ChannelState::Closing || ch.state == ChannelState::Dispute)
+                        && env.ledger().timestamp() > ch.dispute_deadline
+                    {
+                        client.finalize(&channel_id, &ch.sequence);
+                        prop_assert_eq!(
+                            client.get_channel(&channel_id).unwrap().state,
+                            ChannelState::Closed
+                        );
+                    }
+                }
+                _ => {}
+            }
+
+            let channel = client.get_channel(&channel_id).unwrap();
+            if channel.state != ChannelState::Closed {
+                prop_assert!(channel.balance_a >= 0, "balance_a went negative");
+                prop_assert!(channel.balance_b >= 0, "balance_b went negative");
+                prop_assert_eq!(
+                    channel.balance_a.saturating_add(channel.balance_b),
+                    deposited,
+                    "balances stopped summing to the deposited total"
+                );
+            }
+        }
+    }
+
     /// Issue #1431: finalize must pay out the highest sequence submitted before
     /// the window closed, not the first or the last attempted.
     #[test]

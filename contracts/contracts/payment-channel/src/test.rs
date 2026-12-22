@@ -834,6 +834,136 @@ fn unused_bounty_returns_to_depositor_on_finalize() {
     let _ = counterparty;
 }
 
+// ── Balance validation (issue #1943) ─────────────────────────────────────
+
+#[test]
+fn submit_state_rejects_negative_balance_a() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    let result = client.try_submit_state(&channel_id, &-1, &101, &1, &depositor, &counterparty);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn submit_state_rejects_negative_balance_b() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    let result = client.try_submit_state(&channel_id, &101, &-1, &1, &depositor, &counterparty);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn submit_state_rejects_balances_not_summing_to_escrow() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    // balance_a + balance_b = 120, but total_escrow = 100
+    let result = client.try_submit_state(&channel_id, &60, &60, &1, &depositor, &counterparty);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn initiate_close_rejects_negative_balance_a() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    let result = client.try_initiate_close(&channel_id, &-1, &101, &1, &depositor);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn initiate_close_rejects_balances_not_summing_to_escrow() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    let result = client.try_initiate_close(&channel_id, &30, &30, &1, &depositor);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn dispute_rejects_negative_balance_a() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    client.initiate_close(&channel_id, &60, &40, &1, &depositor);
+    let result = client.try_dispute(&channel_id, &-1, &101, &2, &depositor, &counterparty);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn dispute_rejects_balances_not_summing_to_escrow() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    client.initiate_close(&channel_id, &60, &40, &1, &depositor);
+    let result = client.try_dispute(&channel_id, &90, &20, &2, &depositor, &counterparty);
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn watchtower_submit_rejects_balances_not_summing_to_escrow() {
+    let (env, client, depositor, counterparty, watchtower, _token, _tc, channel_id) =
+        setup_watchtower();
+    client.register_watchtower(&channel_id, &depositor, &watchtower, &0);
+    client.initiate_close(&channel_id, &700, &300, &1, &depositor);
+
+    let result = client.try_watchtower_submit(
+        &channel_id,
+        &watchtower,
+        &800,
+        &300,
+        &2,
+        &depositor,
+        &counterparty,
+    );
+    assert_eq!(result, Err(Ok(Error::InvalidBalances)));
+}
+
+#[test]
+fn balances_conserved_after_bounty_reserved_and_restored() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+    let watchtower = Address::generate(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &200, &W);
+
+    // Register watchtower with a bounty — total_escrow decreases.
+    client.register_watchtower(&channel_id, &depositor, &watchtower, &50);
+    let ch = client.get_channel(&channel_id).unwrap();
+    assert_eq!(ch.balance_a + ch.balance_b, ch.total_escrow);
+    assert_eq!(ch.balance_a, 150); // 200 - 50 bounty
+    assert_eq!(ch.total_escrow, 150);
+
+    // Deregister watchtower — bounty goes back to balance_a, total_escrow restored.
+    client.deregister_watchtower(&channel_id, &depositor, &watchtower);
+    let ch = client.get_channel(&channel_id).unwrap();
+    assert_eq!(ch.balance_a + ch.balance_b, ch.total_escrow);
+    assert_eq!(ch.balance_a, 200);
+    assert_eq!(ch.total_escrow, 200);
+}
+
+#[test]
+fn submit_state_accepts_valid_balances_after_top_up() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+    client.top_up(&channel_id, &50, &depositor);
+    // total_escrow = 150
+    client.submit_state(&channel_id, &120, &30, &1, &depositor, &counterparty);
+    let ch = client.get_channel(&channel_id).unwrap();
+    assert_eq!(ch.balance_a + ch.balance_b, ch.total_escrow);
+}
+
 #[test]
 fn neg_init_unauthorized() {
     let env = Env::default();
