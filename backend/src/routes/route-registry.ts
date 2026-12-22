@@ -482,8 +482,7 @@ const ALL_ROUTES: RouteDescriptor[] = [
     tags: ['Provider'],
     summary:
       'Provider management (auth: provider key via x-provider-key header). ' +
-      'GET /receipts/:receiptId and POST /providers/:providerId/payout-challenge remain public ' +
-      '(deliberate decision — challenge endpoints must be reachable by agents without a provider session).',
+      'GET /receipts/:receiptId remains public. Provider routes, including payout challenge creation and verification, require provider authentication.',
     handler: v3ProviderRoutes,
   },
 ];

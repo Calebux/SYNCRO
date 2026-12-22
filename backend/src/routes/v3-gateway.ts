@@ -591,7 +591,7 @@ router.get('/providers/:providerId/revenue', requireProviderAuth, (req: Request,
   }
 });
 
-// ── Challenge endpoints (public — deliberate decision, documented in route registry) ──
+// ── Challenge endpoints (provider authentication applied by router-level middleware) ──
 
 router.post('/providers/:providerId/payout-challenge', (req: Request, res: Response) => {
   try {

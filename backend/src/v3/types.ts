@@ -18,7 +18,7 @@ export interface ProviderRegistration {
   agreementTerms: string;
   mode: ProviderMode;
   payoutVerified: boolean;
-  payoutChallenge: string | null;
+  payoutChallenges: PayoutChallenge[];
   /** Per-provider degraded-mode policy; platform default until overridden. */
   degradedMode: DegradedModePolicy;
   /**
@@ -31,6 +31,12 @@ export interface ProviderRegistration {
   providerSecret: string;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PayoutChallenge {
+  id: string;
+  challenge: string;
+  expiresAt: string;
 }
 
 export interface RegisteredRoute {
