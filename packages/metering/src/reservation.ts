@@ -92,6 +92,38 @@ export class ReservationLedger {
     return { charged: actual, released: r.upperBound - actual };
   }
 
+  /**
+   * Mid-stream top-up: grow a held hold, re-checking headroom first.
+   *
+   * A streaming call can outrun the upper bound it reserved at admission. The
+   * gateway answers by asking the client for more state and extending the
+   * hold; extending re-applies the admission rule — the extra units must fit
+   * inside the principal's remaining allowance — so a top-up can never create
+   * an over-commit that `reserve` would have refused. Expiry is refreshed too,
+   * so a long stream is not swept mid-response for a TTL it was never going to
+   * fit inside.
+   */
+  extend(id: string, additionalUnits: number): { reservedUnits: number; added: number } {
+    const r = this.requireHeld(id);
+    if (!Number.isFinite(additionalUnits) || additionalUnits <= 0) {
+      throw new RangeError(`additionalUnits must be positive, received ${additionalUnits}`);
+    }
+    const available = this.availableFor(r.principal);
+    if (additionalUnits > available) {
+      // Same error type as an admission refusal: the caller maps it to the
+      // same "out of funds" rejection and terminates the stream gracefully.
+      throw new OverageError(
+        `Insufficient allowance to extend: needed ${additionalUnits}, ${available} available`,
+        available,
+        additionalUnits,
+        this.store.limitFor(r.principal),
+      );
+    }
+    r.upperBound += additionalUnits;
+    r.expiresAt = this.now() + this.timeoutMs;
+    return { reservedUnits: r.upperBound, added: additionalUnits };
+  }
+
   /** Returns the whole hold, recording no usage — a failed call is not a cheap call. */
   release(id: string): void {
     this.requireHeld(id).state = 'released';

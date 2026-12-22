@@ -14,6 +14,12 @@ import {
 } from '../../services/v3/payment-challenge-service';
 import { spendCapService } from '../../services/v3/spend-cap-service';
 import { unitEconomicsService } from '../../services/v3/unit-economics-service';
+import { streamTopUpBroker } from '../../services/v3/stream-reservation';
+import { meterUsageLedgerService } from '../../services/usage/meter-usage-ledger';
+import {
+  AgentConsoleError,
+  agentConsoleService,
+} from '../../v3/agent-console-service';
 import { optionalAuthenticate, AuthenticatedRequest, UserRole } from '../../middleware/auth';
 import { meteredRouteRegistry } from '../../services/v3/metering-units';
 import { receiptService } from '../../v3/receipt-runtime';
@@ -173,6 +179,139 @@ export function createV3GatewayRouter(
   router.post('/inference', ...middlewareStack);
   router.post('/storage', ...middlewareStack);
   router.post('/compute', ...middlewareStack);
+
+  /**
+   * Mid-stream top-up (streaming reservation cutoff, follow-up to #1446).
+   *
+   * A metered stream that would overrun its reservation emits a
+   * `topup_required` frame and pauses. This endpoint is where the client
+   * answers: it supplies fresh channel state covering the additional units.
+   * Every admission rule re-runs against the incremental amount — payment
+   * proof, spend cap, principal aggregate — and only then is the reservation
+   * extended and the stream resumed. A rejection here resolves the waiting
+   * stream with "no top-up", which terminates it gracefully and charges
+   * exactly the units already delivered.
+   */
+  router.post('/stream/:reservationId/topup', async (req: Request, res: Response) => {
+    const reservationId = req.params.reservationId;
+    const pending = streamTopUpBroker.pendingFor(reservationId);
+
+    if (!pending) {
+      return res.status(409).json({
+        error: 'No pending top-up for this reservation',
+        code: 'NO_PENDING_TOPUP',
+      });
+    }
+
+    const paymentSignatureHeader = req.headers['payment-signature'] as string | undefined;
+    if (!paymentSignatureHeader) {
+      const contract = process.env.SOROBAN_CONTRACT_ADDRESS;
+      if (!contract) {
+        return res.status(503).json({
+          error: 'Payment challenge unavailable',
+          message: 'No payment contract is configured for this network',
+        });
+      }
+      const { challenge, headerValue } = generatePaymentChallenge({
+        amount: String(pending.additionalAmount),
+        settlementAsset: pending.settlementAsset,
+        rate: String(pending.additionalAmount / Math.max(1, pending.additionalUnits)),
+        contract,
+        chain: `stellar:${process.env.STELLAR_NETWORK ?? 'testnet'}`,
+      }, (message) => receiptService.signMessage(message));
+      res.setHeader('PAYMENT-REQUIRED', headerValue);
+      return res.status(402).json({
+        error: 'Payment required: provide a PAYMENT-SIGNATURE header covering the additional units',
+        challenge,
+      });
+    }
+
+    const proof = parsePaymentProof(paymentSignatureHeader);
+    if (!proof) {
+      return res.status(402).json({
+        error: 'Invalid payment proof structure in PAYMENT-SIGNATURE header',
+        code: 'INVALID_PROOF_STRUCTURE',
+      });
+    }
+
+    const verification = verifyPaymentProof(proof, pending.additionalAmount);
+    if (!verification.valid) {
+      return res.status(402).json({
+        error: verification.error,
+        code: verification.code,
+        details: verification.details,
+      });
+    }
+
+    // Incremental admission: the extra units must clear the same rails a new
+    // call would — spend cap and principal aggregate — before the hold grows.
+    const capCheck = spendCapService.canTransact(pending.agentId, pending.additionalAmount);
+    if (!capCheck.canTransact) {
+      streamTopUpBroker.decline(reservationId, 'spend cap admission failed for top-up');
+      return res.status(402).json({
+        error: 'Spend cap admission failed for top-up',
+        remainingAllowance: capCheck.remainingAllowance,
+        requiredAmount: capCheck.requiredAmount,
+        reason: capCheck.reason,
+      });
+    }
+
+    try {
+      agentConsoleService.checkPrincipalAdmission(pending.agentId, pending.additionalAmount);
+    } catch (error) {
+      if (error instanceof AgentConsoleError && error.code === 'principal_daily_cap_exceeded') {
+        streamTopUpBroker.decline(reservationId, error.code);
+        return res.status(error.status).json({ error: error.code, message: error.message });
+      }
+      throw error;
+    }
+
+    // Fail closed on the durable side too: an extension we cannot persist is
+    // not an extension, and the stream must not resume on top of it.
+    const extended = meterReservationTracker.extend(
+      reservationId,
+      pending.additionalUnits,
+      pending.additionalAmount,
+    );
+    if (!extended) {
+      streamTopUpBroker.decline(reservationId, 'reservation is no longer held');
+      return res.status(409).json({
+        error: 'Reservation is no longer held; top-up not applied',
+        code: 'RESERVATION_NOT_HELD',
+      });
+    }
+
+    const ledgerExtension = await meterUsageLedgerService.extend({
+      reservationId,
+      additionalUnits: pending.additionalUnits,
+      additionalAmount: pending.additionalAmount,
+    });
+    if (!ledgerExtension.extended) {
+      meterReservationTracker.release(reservationId, 'Top-up could not be persisted durably');
+      await meterUsageLedgerService.release(
+        reservationId,
+        'Top-up could not be persisted durably',
+      );
+      streamTopUpBroker.decline(reservationId, 'meter extension write failed');
+      return res.status(503).json({
+        error: 'Metering unavailable — top-up not applied',
+        code: 'METER_TOPUP_UNAVAILABLE',
+      });
+    }
+
+    streamTopUpBroker.submit(reservationId, {
+      topUpId: pending.topUpId,
+      additionalUnits: pending.additionalUnits,
+      additionalAmount: pending.additionalAmount,
+    });
+
+    return res.status(200).json({
+      accepted: true,
+      reservationId,
+      additionalUnits: pending.additionalUnits,
+      additionalAmount: pending.additionalAmount,
+    });
+  });
 
   /**
    * Explicit Challenge endpoint (402 generation)

@@ -1,4 +1,5 @@
 import logger from '../../config/logger';
+import type { StreamMeterRouteConfig } from './stream-reservation';
 
 /**
  * Model a unit as a named quantity with an integer representation.
@@ -26,10 +27,13 @@ export type QuantityExtractor = (ctx: ResponseExtractionContext) => number | Pro
 
 /**
  * Route configuration declaring unit metering rules.
+ *
+ * The streaming fields (streamUnitCounter, topUp*) only apply while a
+ * response is streamed; they drive the mid-stream reservation cutoff and the
+ * top-up request the gateway emits before the hold runs out.
  */
-export interface MeteredRouteConfig {
-  path: string;
-  unitName: string; // 'tokens' | 'bytes' | 'calls' | 'seconds' | custom
+export interface MeteredRouteConfig extends StreamMeterRouteConfig {
+  path: string; // 'tokens' | 'bytes' | 'calls' | 'seconds' | custom unit name (see StreamMeterRouteConfig)
   unitPrice: number; // cost per integer unit
   settlementAsset: string;
   reservationBound: number; // upper bound integer units reserved upfront

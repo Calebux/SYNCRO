@@ -26,6 +26,7 @@ import { getRequestId } from '../../middleware/requestContext';
 import {
   CommitOutcome,
   DegradedUsageReason,
+  ExtendOutcome,
   MeterUsageLedgerRow,
   ReleaseOutcome,
   ReserveOutcome,
@@ -260,6 +261,66 @@ export class MeterUsageLedgerService {
     };
   }
 
+  /**
+   * Grow a still-held reservation mid-stream (streaming cutoff follow-up).
+   *
+   * A streamed response can outrun the units it reserved at admission. When
+   * the client supplies fresh channel state, the gateway extends the held row
+   * here — reserved units and amount move up together so commit settles
+   * against real coverage, and the TTL is refreshed so a long stream is not
+   * classified as an orphan halfway through.
+   *
+   * Read-then-write rather than a single statement: the stream broker allows
+   * one outstanding top-up per reservation, so there is no concurrent extend
+   * to race with. `extended: false` means the row was never held (settled,
+   * released, or expired) and the caller must fail closed.
+   */
+  async extend(input: {
+    reservationId: string;
+    additionalUnits: number;
+    additionalAmount: number;
+    ttlMs?: number;
+    correlationId?: string | null;
+  }): Promise<ExtendOutcome> {
+    const { data, error: readError } = await supabase
+      .from('meter_usage_ledger')
+      .select('reserved_units, reserved_amount')
+      .eq('reservation_id', input.reservationId)
+      .eq('status', 'reserved')
+      .maybeSingle();
+    if (readError) {
+      logger.error('[MeterUsageLedger] Failed to read reservation for extension', {
+        reservationId: input.reservationId,
+        error: readError.message,
+      });
+      return { reservationId: input.reservationId, extended: false };
+    }
+    if (!data) {
+      logger.warn('[MeterUsageLedger] Extension matched no reserved row', {
+        reservationId: input.reservationId,
+      });
+      return { reservationId: input.reservationId, extended: false };
+    }
+    const ttlMs = input.ttlMs ?? DEFAULT_RESERVATION_TTL_MS;
+    const { error } = await supabase
+      .from('meter_usage_ledger')
+      .update({
+        reserved_units: (data.reserved_units ?? 0) + input.additionalUnits,
+        reserved_amount: (data.reserved_amount ?? 0) + input.additionalAmount,
+        expires_at: new Date(Date.now() + ttlMs).toISOString(),
+        correlation_id: input.correlationId ?? getRequestId() ?? null,
+      })
+      .eq('reservation_id', input.reservationId)
+      .eq('status', 'reserved');
+    if (error) {
+      logger.error('[MeterUsageLedger] Failed to persist reservation extension', {
+        reservationId: input.reservationId,
+        error: error.message,
+      });
+      return { reservationId: input.reservationId, extended: false };
+    }
+    return { reservationId: input.reservationId, extended: true };
+  }
   /**
    * Record that a reservation will never be billed. The reason is mandatory:
    * it is the only thing that lets the reconciler tell a deliberate release
