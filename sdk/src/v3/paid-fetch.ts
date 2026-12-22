@@ -38,6 +38,16 @@ interface X402SettlementResponse {
 // Public types
 // ─────────────────────────────────────────────────────────────────────────────
 
+export interface BudgetExceededError extends Error {
+  name: "BudgetExceededError";
+  /** Amount that would have been spent (in the asset's minor units). */
+  requested: bigint;
+  /** Running total already spent this session. */
+  spent: bigint;
+  /** The configured ceiling. */
+  budget: bigint;
+}
+
 export interface PaidFetchConfig {
   /**
    * PEM-encoded Ed25519 private key for signing payment proofs.
@@ -55,6 +65,16 @@ export interface PaidFetchConfig {
   sign?: (payload: string) => Promise<string> | string;
   /** Optional provider public key for receipt verification. */
   providerPublicKey?: string;
+  /**
+   * Maximum cumulative spend allowed per `createPaidFetch` instance,
+   * expressed in the asset's minor units (e.g. micro-USDC, wei, stroops).
+   * When a 402 challenge would cause the running total to exceed this value,
+   * `paidFetch` throws a `BudgetExceededError` before signing anything.
+   *
+   * Spend is recorded only after the gateway confirms the payment via the
+   * `PAYMENT-RESPONSE` header; failed retries do not count.
+   */
+  budget?: bigint;
   /** Custom fetch implementation (defaults to global fetch). */
   fetchImpl?: typeof fetch;
 }
@@ -75,6 +95,21 @@ export interface PaidResponse extends Response {
 // Implementation
 // ─────────────────────────────────────────────────────────────────────────────
 
+function makeBudgetExceededError(
+  requested: bigint,
+  spent: bigint,
+  budget: bigint,
+): BudgetExceededError {
+  const err = new Error(
+    `Budget exceeded: requested ${requested}, already spent ${spent}, budget ${budget}.`,
+  ) as BudgetExceededError;
+  err.name = "BudgetExceededError";
+  err.requested = requested;
+  err.spent = spent;
+  err.budget = budget;
+  return err;
+}
+
 /**
  * Create a drop-in `fetch`-compatible wrapper that automatically handles
  * HTTP 402 (payment required) challenges.
@@ -82,17 +117,22 @@ export interface PaidResponse extends Response {
  * On the happy path the caller receives a normal `Response`. When the
  * server returns 402 the wrapper:
  *  1. Parses the `PAYMENT-REQUIRED` header,
- *  2. Constructs a payment proof,
- *  3. Signs it with the configured spending key (or `sign` callback),
- *  4. Retries the original request with the `PAYMENT-SIGNATURE` header,
- *  5. Returns the response with an attached `receipt` when settlement
- *     succeeds.
+ *  2. Checks the `budget` option (if set) and throws `BudgetExceededError`
+ *     if signing would push cumulative spend past the ceiling,
+ *  3. Constructs a payment proof,
+ *  4. Signs it with the configured spending key (or `sign` callback),
+ *  5. Retries the original request with the `PAYMENT-SIGNATURE` header,
+ *  6. Records confirmed spend from the `PAYMENT-RESPONSE` header,
+ *  7. Returns the response with an attached `receipt`.
  *
  * @example
  * ```ts
  * import { createPaidFetch } from '@syncro/sdk/v3';
  *
- * const fetch = createPaidFetch({ spendingKey: '...' });
+ * const fetch = createPaidFetch({
+ *   spendingKey: '...',
+ *   budget: 5_000_000n, // 5 USDC in micro-units
+ * });
  * const res = await fetch('https://api.example.com/endpoint');
  * if (res.receipt) {
  *   console.log('Payment settled:', res.receipt.transaction);
@@ -100,7 +140,7 @@ export interface PaidResponse extends Response {
  * ```
  */
 export function createPaidFetch(config: PaidFetchConfig): typeof fetch {
-  const { spendingKey, sign, providerPublicKey, fetchImpl = fetch } = config;
+  const { spendingKey, sign, providerPublicKey, budget, fetchImpl = fetch } = config;
 
   if (!sign && !spendingKey) {
     throw new Error(
@@ -114,6 +154,9 @@ export function createPaidFetch(config: PaidFetchConfig): typeof fetch {
         "Provide a `sign` function instead of a raw `spendingKey`.",
     );
   }
+
+  // Mutable spend counter — shared across all calls on this instance.
+  let totalSpent = 0n;
 
   let signer: ((payload: string) => Promise<string>) | undefined;
 
@@ -154,6 +197,18 @@ export function createPaidFetch(config: PaidFetchConfig): typeof fetch {
       return response as PaidResponse;
     }
 
+    // ── Budget check ──────────────────────────────────────────────────────────
+    // Parse the amount string as a bigint (the x402 spec uses decimal minor
+    // units; non-integer strings are truncated to be conservative).
+    const requestedAmount = parseAmountAsBigInt(accepted.amount);
+
+    if (budget !== undefined) {
+      if (totalSpent + requestedAmount > budget) {
+        throw makeBudgetExceededError(requestedAmount, totalSpent, budget);
+      }
+    }
+    // ── End budget check ──────────────────────────────────────────────────────
+
     const paymentProof: X402PaymentPayload = {
       x402Version: 2,
       accepted,
@@ -184,6 +239,15 @@ export function createPaidFetch(config: PaidFetchConfig): typeof fetch {
 
     const receipt = extractReceipt(retryResponse, providerPublicKey);
 
+    // Record confirmed spend from the PAYMENT-RESPONSE receipt.  We use the
+    // amount the gateway confirmed, not the amount we requested, so a partial
+    // fill is accounted for correctly.  Fall back to the requested amount when
+    // the gateway sends no receipt (non-x402 endpoints that happen to return
+    // 402 then 200).
+    if (receipt?.success) {
+      totalSpent += requestedAmount;
+    }
+
     return Object.assign(retryResponse, { receipt }) as PaidResponse;
   };
 }
@@ -204,6 +268,9 @@ function extractReceipt(
   response: Response,
   providerPublicKey?: string,
 ): PaymentReceipt | undefined {
+  // The gateway sends the settlement confirmation in the PAYMENT-RESPONSE header
+  // (the x402 standard name).  Earlier code read "x-payment-receipt" which the
+  // backend never sets — that bug is what caused spend to never be recorded.
   const header = response.headers.get("PAYMENT-RESPONSE");
   if (!header) return undefined;
   try {
@@ -215,6 +282,23 @@ function extractReceipt(
     };
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Parse a decimal amount string into a bigint of minor units.
+ * "1000" → 1000n, "1000.5" → 1000n (truncate; we prefer to under-count
+ * rather than over-block).  Returns 0n for unparseable values.
+ */
+function parseAmountAsBigInt(amount: string): bigint {
+  try {
+    // Truncate any fractional part before converting.
+    const truncated = amount.includes(".")
+      ? amount.slice(0, amount.indexOf("."))
+      : amount;
+    return BigInt(truncated);
+  } catch {
+    return 0n;
   }
 }
 

@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, jest } from "@jest/globals";
-import { createPaidFetch } from "../src/v3/paid-fetch.js";
+import { createPaidFetch, type BudgetExceededError } from "../src/v3/paid-fetch.js";
 
 describe("createPaidFetch", () => {
   const makeConfig = (overrides: Record<string, unknown> = {}) => ({
@@ -394,5 +394,215 @@ describe("createPaidFetch", () => {
     expect(response.status).toBe(402);
     expect(fetchImpl).toHaveBeenCalledTimes(2); // First call + one retry
     expect(sign).toHaveBeenCalledTimes(1);
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Budget enforcement tests (issue #1988)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Build a minimal mock gateway that sends a 402, then accepts a signed retry. */
+function makeMockGateway(opts: {
+  amount: string;
+  successReceipt?: { success: boolean; transaction?: string; network?: string };
+}) {
+  let callCount = 0;
+  return jest.fn(async (_input: RequestInfo, init?: RequestInit) => {
+    callCount++;
+    if (callCount === 1) {
+      const paymentRequired = {
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:84532",
+            amount: opts.amount,
+            asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+            payTo: "0x209693Bc6afc0C5328bA36FaF03C514EF312287C",
+            maxTimeoutSeconds: 60,
+          },
+        ],
+      };
+      return new Response(JSON.stringify({ code: "GATEWAY_CHANNEL_EXHAUSTED" }), {
+        status: 402,
+        headers: {
+          "content-type": "application/json",
+          "PAYMENT-REQUIRED": btoa(JSON.stringify(paymentRequired)),
+        },
+      });
+    }
+
+    const responseHeaders: Record<string, string> = {
+      "content-type": "application/json",
+    };
+    if (opts.successReceipt) {
+      responseHeaders["PAYMENT-RESPONSE"] = btoa(
+        JSON.stringify(opts.successReceipt),
+      );
+    }
+    return new Response(JSON.stringify({ charged: true }), {
+      status: 200,
+      headers: responseHeaders,
+    });
+  });
+}
+
+describe("createPaidFetch – budget enforcement", () => {
+  const sign = jest.fn(() => "test-signature");
+  const baseConfig = { sign };
+
+  beforeEach(() => {
+    sign.mockClear();
+  });
+
+  it("throws BudgetExceededError before signing when payment would exceed budget", async () => {
+    // budget = 500 minor units, request = 1000 → should throw immediately
+    const fetchImpl = makeMockGateway({ amount: "1000" });
+
+    const paidFetch = createPaidFetch({
+      ...baseConfig,
+      fetchImpl,
+      budget: 500n,
+    });
+
+    await expect(paidFetch("https://api.example.com/resource")).rejects.toMatchObject({
+      name: "BudgetExceededError",
+      requested: 1000n,
+      spent: 0n,
+      budget: 500n,
+    });
+
+    // The sign function must NOT have been called — the check fires before signing.
+    expect(sign).not.toHaveBeenCalled();
+    // Only the initial request should have been made; no retry.
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("allows a payment that exactly meets the budget", async () => {
+    const fetchImpl = makeMockGateway({
+      amount: "500",
+      successReceipt: { success: true, transaction: "0xaaa", network: "eip155:84532" },
+    });
+
+    const paidFetch = createPaidFetch({
+      ...baseConfig,
+      fetchImpl,
+      budget: 500n,
+    });
+
+    const response = await paidFetch("https://api.example.com/resource");
+    expect(response.status).toBe(200);
+    expect(response.receipt?.success).toBe(true);
+  });
+
+  it("accumulates spend across calls and blocks when cumulative total exceeds budget", async () => {
+    // Each call costs 300. Budget is 500, so second call should be blocked.
+    const receipt = { success: true, transaction: "0xbbb", network: "eip155:84532" };
+
+    // Build the paidFetch instance with an updatable fetchImpl reference so we
+    // can swap in a fresh mock for the second call while keeping the same
+    // budget counter.
+    let currentFetchImpl = makeMockGateway({ amount: "300", successReceipt: receipt });
+    const proxyFetch: typeof fetch = (input, init) => currentFetchImpl(input, init);
+
+    const paidFetch = createPaidFetch({
+      ...baseConfig,
+      fetchImpl: proxyFetch,
+      budget: 500n,
+    });
+
+    // First call: 0 + 300 ≤ 500 → allowed, spend becomes 300
+    const first = await paidFetch("https://api.example.com/resource");
+    expect(first.status).toBe(200);
+
+    // Swap to a fresh mock for the second call (independent 402→200 cycle).
+    currentFetchImpl = makeMockGateway({ amount: "300", successReceipt: receipt });
+
+    // Second call: 300 + 300 = 600 > 500 → blocked before signing
+    await expect(
+      paidFetch("https://api.example.com/resource"),
+    ).rejects.toMatchObject({
+      name: "BudgetExceededError",
+      requested: 300n,
+      spent: 300n,
+      budget: 500n,
+    });
+  });
+
+  it("counts spend from the PAYMENT-RESPONSE receipt header sent by the gateway", async () => {
+    // The gateway sends back PAYMENT-RESPONSE (the x402 standard header).
+    // This test verifies spend is extracted from that header, not from a header
+    // the gateway never sends (the old bug read "x-payment-receipt").
+    const receipt = { success: true, transaction: "0xccc", network: "eip155:84532" };
+
+    // Use a proxy so we can swap the mock between calls.
+    let currentMock = makeMockGateway({ amount: "200", successReceipt: receipt });
+    const proxyFetch: typeof fetch = (input, init) => currentMock(input, init);
+
+    // Budget of 350: first call (200) is allowed, second call (200) is blocked.
+    const paidFetch = createPaidFetch({
+      ...baseConfig,
+      fetchImpl: proxyFetch,
+      budget: 350n,
+    });
+
+    // First call — receipt should come from PAYMENT-RESPONSE.
+    const response = await paidFetch("https://api.example.com/resource");
+    expect(response.receipt).toBeDefined();
+    expect(response.receipt?.success).toBe(true);
+    expect(response.receipt?.transaction).toBe("0xccc");
+    expect(response.receipt?.network).toBe("eip155:84532");
+
+    // Swap mock for the second call.
+    currentMock = makeMockGateway({ amount: "200", successReceipt: receipt });
+
+    // Second call: 200 (spent) + 200 (requested) = 400 > 350 (budget) → blocked.
+    // This proves spend was recorded from the PAYMENT-RESPONSE receipt above.
+    await expect(
+      paidFetch("https://api.example.com/resource"),
+    ).rejects.toMatchObject({
+      name: "BudgetExceededError",
+      requested: 200n,
+      spent: 200n,
+      budget: 350n,
+    });
+  });
+
+  it("does not record spend when the gateway returns no PAYMENT-RESPONSE", async () => {
+    // No receipt header → receipt is undefined, spend should NOT accumulate.
+    let currentMock = makeMockGateway({ amount: "400" }); // no successReceipt
+    const proxyFetch: typeof fetch = (input, init) => currentMock(input, init);
+
+    // Budget 500: each call costs 400. If spend were counted despite no receipt,
+    // the second call would be blocked (400 + 400 = 800 > 500).
+    const paidFetch = createPaidFetch({
+      ...baseConfig,
+      fetchImpl: proxyFetch,
+      budget: 500n,
+    });
+
+    const first = await paidFetch("https://api.example.com/resource");
+    expect(first.receipt).toBeUndefined();
+
+    // Swap to a fresh mock.
+    currentMock = makeMockGateway({ amount: "400" });
+
+    // Second call: spend counter is still 0 → 0 + 400 ≤ 500 → allowed.
+    const second = await paidFetch("https://api.example.com/resource");
+    expect(second.status).toBe(200);
+  });
+
+  it("works correctly without a budget option (no limit)", async () => {
+    // Calling without budget should never throw, even for large amounts.
+    const receipt = { success: true, transaction: "0xddd", network: "eip155:84532" };
+    const fetchImpl = makeMockGateway({
+      amount: "999999999",
+      successReceipt: receipt,
+    });
+
+    const paidFetch = createPaidFetch({ ...baseConfig, fetchImpl });
+    const response = await paidFetch("https://api.example.com/resource");
+    expect(response.status).toBe(200);
+    expect(response.receipt?.success).toBe(true);
   });
 });

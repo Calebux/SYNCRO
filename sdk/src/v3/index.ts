@@ -44,6 +44,7 @@ export {
 
 export {
   createPaidFetch,
+  type BudgetExceededError,
   type PaidFetchConfig,
   type PaidResponse,
   type PaymentReceipt,
