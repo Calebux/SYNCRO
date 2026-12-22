@@ -179,6 +179,12 @@ pub struct PaymentChannel {
     /// Stored so `dispute` can reset the deadline to `now + dispute_window`
     /// rather than relying on a global constant.
     pub dispute_window: u64,
+    /// Total amount of tokens deposited into this channel minus any reserved
+    /// watchtower bounty.  Every state update must satisfy
+    /// `balance_a + balance_b == total_escrow` with both values >= 0,
+    /// preventing the contract from ever paying out more than this channel
+    /// holds (see issue #1943).
+    pub total_escrow: i128,
 }
 
 #[contracterror]
@@ -221,6 +227,9 @@ pub enum Error {
     NoPendingAdmin = 1624,
     /// The caller is not the nominated pending admin.
     NotPendingAdmin = 1625,
+    /// The submitted balances are negative or do not sum to the channel's
+    /// total escrow (issue #1943).
+    InvalidBalances = 1626,
 }
 
 #[contract]
@@ -359,6 +368,7 @@ impl PaymentChannelContract {
             dispute_deadline: now + dispute_window,
             closing_started_at: 0,
             dispute_window,
+            total_escrow: deposit_amount,
         };
 
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(id), &channel);
@@ -424,6 +434,15 @@ impl PaymentChannelContract {
             return Err(Error::Unauthorized);
         }
 
+        // Validate that balances are non-negative and sum to the total escrow.
+        if balance_a < 0 || balance_b < 0 {
+            return Err(Error::InvalidBalances);
+        }
+        let sum = balance_a.checked_add(balance_b).ok_or(Error::InvalidBalances)?;
+        if sum != channel.total_escrow {
+            return Err(Error::InvalidBalances);
+        }
+
         sig_a.require_auth();
         sig_b.require_auth();
 
@@ -459,6 +478,15 @@ impl PaymentChannelContract {
         }
         if sig != channel.depositor && sig != channel.counterparty {
             return Err(Error::Unauthorized);
+        }
+
+        // Validate that balances are non-negative and sum to the total escrow.
+        if balance_a < 0 || balance_b < 0 {
+            return Err(Error::InvalidBalances);
+        }
+        let sum = balance_a.checked_add(balance_b).ok_or(Error::InvalidBalances)?;
+        if sum != channel.total_escrow {
+            return Err(Error::InvalidBalances);
         }
 
         sig.require_auth();
@@ -515,6 +543,15 @@ impl PaymentChannelContract {
             || (sig_a == channel.counterparty && sig_b == channel.depositor))
         {
             return Err(Error::Unauthorized);
+        }
+
+        // Validate that balances are non-negative and sum to the total escrow.
+        if balance_a < 0 || balance_b < 0 {
+            return Err(Error::InvalidBalances);
+        }
+        let sum = balance_a.checked_add(balance_b).ok_or(Error::InvalidBalances)?;
+        if sum != channel.total_escrow {
+            return Err(Error::InvalidBalances);
         }
 
         sig_a.require_auth();
@@ -622,6 +659,7 @@ impl PaymentChannelContract {
 
         // ── EFFECTS ─────────────────────────────────────────────────────────
         channel.balance_a += amount;
+        channel.total_escrow += amount;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
 
         env.events().publish(
@@ -819,6 +857,7 @@ impl PaymentChannelContract {
                 return Err(Error::InsufficientBalance);
             }
             channel.balance_a -= bounty;
+            channel.total_escrow -= bounty;
             syncro_common::ttl::persistent_set(&env, &DataKey::WatchtowerBounty(channel_id), &bounty);
             syncro_common::ttl::persistent_set(&env, &DataKey::BountyPaid(channel_id), &false);
             syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
@@ -874,6 +913,7 @@ impl PaymentChannelContract {
             .unwrap_or(0);
         if remaining.is_empty() && bounty > 0 && !paid {
             channel.balance_a += bounty;
+            channel.total_escrow += bounty;
             syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
             syncro_common::ttl::persistent_set(&env, &DataKey::WatchtowerBounty(channel_id), &0i128);
         }
@@ -925,7 +965,11 @@ impl PaymentChannelContract {
             return Err(Error::StaleState);
         }
         if balance_a < 0 || balance_b < 0 {
-            return Err(Error::InvalidAmount);
+            return Err(Error::InvalidBalances);
+        }
+        let sum = balance_a.checked_add(balance_b).ok_or(Error::InvalidBalances)?;
+        if sum != channel.total_escrow {
+            return Err(Error::InvalidBalances);
         }
 
         let towers: Vec<Address> = syncro_common::ttl::persistent_get(&env, &DataKey::Watchtowers(channel_id))

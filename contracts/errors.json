@@ -323,6 +323,102 @@
       "global_code": 1610,
       "local_code": 11
     },
+    "1611": {
+      "contract": "payment-channel",
+      "variant": "NotWatchtower",
+      "global_code": 1611,
+      "local_code": 12
+    },
+    "1612": {
+      "contract": "payment-channel",
+      "variant": "WatchtowerAlreadyRegistered",
+      "global_code": 1612,
+      "local_code": 13
+    },
+    "1613": {
+      "contract": "payment-channel",
+      "variant": "BountyExceedsCap",
+      "global_code": 1613,
+      "local_code": 14
+    },
+    "1614": {
+      "contract": "payment-channel",
+      "variant": "InvalidBounty",
+      "global_code": 1614,
+      "local_code": 15
+    },
+    "1615": {
+      "contract": "payment-channel",
+      "variant": "WatchtowerIsParty",
+      "global_code": 1615,
+      "local_code": 16
+    },
+    "1616": {
+      "contract": "payment-channel",
+      "variant": "ProofAlreadyUsed",
+      "global_code": 1616,
+      "local_code": 17
+    },
+    "1617": {
+      "contract": "payment-channel",
+      "variant": "ProofExpired",
+      "global_code": 1617,
+      "local_code": 18
+    },
+    "1618": {
+      "contract": "payment-channel",
+      "variant": "ProofChannelMismatch",
+      "global_code": 1618,
+      "local_code": 19
+    },
+    "1619": {
+      "contract": "payment-channel",
+      "variant": "ProofInvalidRequestHash",
+      "global_code": 1619,
+      "local_code": 20
+    },
+    "1620": {
+      "contract": "payment-channel",
+      "variant": "ProofInvalidAmount",
+      "global_code": 1620,
+      "local_code": 21
+    },
+    "1621": {
+      "contract": "payment-channel",
+      "variant": "InvalidDisputeWindow",
+      "global_code": 1621,
+      "local_code": 22
+    },
+    "1622": {
+      "contract": "payment-channel",
+      "variant": "ContractNotPaused",
+      "global_code": 1622,
+      "local_code": 23
+    },
+    "1623": {
+      "contract": "payment-channel",
+      "variant": "GracePeriodNotElapsed",
+      "global_code": 1623,
+      "local_code": 24
+    },
+    "1624": {
+      "contract": "payment-channel",
+      "variant": "NoPendingAdmin",
+      "global_code": 1624,
+      "local_code": 25
+    },
+    "1625": {
+      "contract": "payment-channel",
+      "variant": "NotPendingAdmin",
+      "global_code": 1625,
+      "local_code": 26
+    },
+    "1626": {
+      "contract": "payment-channel",
+      "variant": "InvalidBalances",
+      "global_code": 1626,
+      "local_code": 27
+    },
     "1700": {
       "contract": "contract-upgrade",
       "variant": "NotInitialized",
