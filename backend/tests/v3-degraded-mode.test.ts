@@ -17,6 +17,14 @@ import { join } from 'node:path';
 const scratch = mkdtempSync(join(tmpdir(), 'syncro-degraded-'));
 process.env.METER_DEGRADED_LOG_PATH = join(scratch, 'degraded-usage.jsonl');
 
+// The paid-call path persists a receipt (and the gateway's usage ledger), which
+// pulls in `config/database`. Point it at the in-memory fake so a call can
+// settle without a live PostgREST, exactly as the sibling v3 suites do.
+jest.mock('../src/config/database', () => {
+  const { FakeStore, USAGE_TABLES } = require('./helpers/fake-usage-store');
+  return { supabase: new FakeStore(['v3_receipts', ...USAGE_TABLES]).client };
+});
+
 const routerModule = require('../src/routes/v3-gateway');
 const router = routerModule.default as express.Router;
 const degradedAdmission = routerModule.degradedAdmission as {
@@ -35,6 +43,7 @@ const { counterStoreHealth } = require('../src/v3/counter-store-health') as {
 
 interface ProviderUnderTest {
   providerId: string;
+  providerSecret: string;
   agentId: string;
 }
 
@@ -97,23 +106,29 @@ describe('v3 gateway degraded mode (#1444)', () => {
     });
     expect(registerRes.status).toBe(201);
     const providerId = registerRes.body.data.providerId as string;
+    const providerSecret = registerRes.body.data.providerSecret as string;
 
+    // The router-level provider guard covers every `:providerId` subroute, so
+    // onboarding authenticates as the provider it just registered.
     const challengeRes = await request(app)
       .post(`/api/v3/providers/${providerId}/payout-challenge`)
+      .set('x-provider-key', providerSecret)
       .send({});
     const signature = Buffer.from(kp.sign(Buffer.from(challengeRes.body.data.challenge))).toString('base64');
     await request(app)
       .post(`/api/v3/providers/${providerId}/payout-verify`)
+      .set('x-provider-key', providerSecret)
       .send({ signature })
       .expect(200);
 
     await request(app)
       .post(`/api/v3/providers/${providerId}/routes`)
+      .set('x-provider-key', providerSecret)
       .send({
         pathPattern: '/echo/*',
         method: 'POST',
-        unit: 'request',
-        price,
+        unit: 'call',
+        priceStroops: price,
         quantityExtractor: 'constant:1',
       })
       .expect(201);
@@ -123,7 +138,7 @@ describe('v3 gateway degraded mode (#1444)', () => {
       .send({ agentId, scopes: ['POST:/echo/*'] })
       .expect(201);
 
-    return { providerId, agentId };
+    return { providerId, providerSecret, agentId };
   }
 
   function paid(agentId: string, providerId: string) {
@@ -139,8 +154,15 @@ describe('v3 gateway degraded mode (#1444)', () => {
       });
   }
 
+  /** Read the degraded posture as the given provider (auth: #1975). */
+  function readDegraded(providerSecret: string) {
+    return request(app)
+      .get('/api/v3/gateway/degraded')
+      .set('x-provider-key', providerSecret);
+  }
+
   it('serves fail-open during an outage, flags the response, and writes the call to the durable log', async () => {
-    const { providerId, agentId } = await onboard(2);
+    const { providerId, providerSecret, agentId } = await onboard(2);
     setStore(false);
 
     const res = await paid(agentId, providerId).expect(200);
@@ -157,16 +179,19 @@ describe('v3 gateway degraded mode (#1444)', () => {
       receiptId: expect.any(String),
     });
 
-    const snapshot = await request(app).get('/api/v3/gateway/degraded').expect(200);
+    const snapshot = await readDegraded(providerSecret).expect(200);
     expect(snapshot.body.data.degraded).toBe(true);
     expect(snapshot.body.data.counterStoreAvailable).toBe(false);
-    expect(snapshot.body.data.logPath).toBe(degradedUsageLog.filePath);
-    const status = snapshot.body.data.providers.find((p: { providerId: string }) => p.providerId === providerId);
-    expect(status).toMatchObject({ exposureUsed: 2, degradedCalls: 1, rejectedCalls: 0 });
+    expect(snapshot.body.data.provider).toMatchObject({
+      providerId,
+      exposureUsed: 2,
+      degradedCalls: 1,
+      rejectedCalls: 0,
+    });
   });
 
   it('refuses with GATEWAY_METER_DEGRADED once the exposure ceiling is reached', async () => {
-    const { providerId, agentId } = await onboard(2, { exposureCeiling: 4 });
+    const { providerId, providerSecret, agentId } = await onboard(2, { exposureCeiling: 4 });
     setStore(false);
 
     await paid(agentId, providerId).expect(200);
@@ -180,15 +205,18 @@ describe('v3 gateway degraded mode (#1444)', () => {
       reason: 'exposure_ceiling',
     });
 
-    const snapshot = await request(app).get('/api/v3/gateway/degraded').expect(200);
-    const status = snapshot.body.data.providers.find((p: { providerId: string }) => p.providerId === providerId);
-    expect(status).toMatchObject({ exposureUsed: 4, degradedCalls: 2, rejectedCalls: 1 });
-    expect(snapshot.body.data.totals.rejectedCalls).toBe(1);
+    const snapshot = await readDegraded(providerSecret).expect(200);
+    expect(snapshot.body.data.provider).toMatchObject({
+      providerId,
+      exposureUsed: 4,
+      degradedCalls: 2,
+      rejectedCalls: 1,
+    });
     expect(logRecordsFor(providerId)).toHaveLength(2);
   });
 
   it('refuses immediately for a fail-closed provider, without touching the upstream', async () => {
-    const { providerId, agentId } = await onboard(40, { failMode: 'fail_closed' });
+    const { providerId, providerSecret, agentId } = await onboard(40, { failMode: 'fail_closed' });
     setStore(false);
 
     const refused = await paid(agentId, providerId).expect(503);
@@ -199,9 +227,8 @@ describe('v3 gateway degraded mode (#1444)', () => {
     expect(refused.headers['retry-after']).toBe('10');
     expect((global.fetch as jest.Mock).mock.calls).toHaveLength(0);
 
-    const snapshot = await request(app).get('/api/v3/gateway/degraded').expect(200);
-    const status = snapshot.body.data.providers.find((p: { providerId: string }) => p.providerId === providerId);
-    expect(status).toMatchObject({ exposureUsed: 0, rejectedCalls: 1 });
+    const snapshot = await readDegraded(providerSecret).expect(200);
+    expect(snapshot.body.data.provider).toMatchObject({ providerId, exposureUsed: 0, rejectedCalls: 1 });
     expect(logRecordsFor(providerId)).toHaveLength(0);
   });
 
@@ -223,7 +250,7 @@ describe('v3 gateway degraded mode (#1444)', () => {
   });
 
   it('recovers on the next call once the counter store is back', async () => {
-    const { providerId, agentId } = await onboard(2);
+    const { providerId, providerSecret, agentId } = await onboard(2);
     setStore(false);
     const degraded = await paid(agentId, providerId).expect(200);
     expect(degraded.headers['x-meter-degraded']).toBe('1');
@@ -232,17 +259,18 @@ describe('v3 gateway degraded mode (#1444)', () => {
     const recovered = await paid(agentId, providerId).expect(200);
     expect(recovered.headers['x-meter-degraded']).toBeUndefined();
 
-    const snapshot = await request(app).get('/api/v3/gateway/degraded').expect(200);
+    const snapshot = await readDegraded(providerSecret).expect(200);
     expect(snapshot.body.data.degraded).toBe(false);
     expect(snapshot.body.data.counterStoreAvailable).toBe(true);
     expect(snapshot.body.data.outageId).toBeNull();
   });
 
   it('updates the per-provider policy at runtime', async () => {
-    const { providerId, agentId } = await onboard(2);
+    const { providerId, providerSecret, agentId } = await onboard(2);
 
     const patched = await request(app)
       .patch(`/api/v3/providers/${providerId}/degraded-mode-policy`)
+      .set('x-provider-key', providerSecret)
       .send({ failMode: 'fail_closed' })
       .expect(200);
     expect(patched.body.data).toMatchObject({ failMode: 'fail_closed', exposureCeiling: 100 });
@@ -253,13 +281,52 @@ describe('v3 gateway degraded mode (#1444)', () => {
 
     await request(app)
       .patch(`/api/v3/providers/${providerId}/degraded-mode-policy`)
+      .set('x-provider-key', providerSecret)
       .send({ failMode: 'fail_open' })
       .expect(200);
     await paid(agentId, providerId).expect(200);
 
     await request(app)
       .patch(`/api/v3/providers/${providerId}/degraded-mode-policy`)
+      .set('x-provider-key', providerSecret)
       .send({})
       .expect(400);
+  });
+
+  // ── Degraded posture auth & scoping (#1975) ──────────────────────
+
+  it('requires provider authentication on the degraded posture endpoint (#1975)', async () => {
+    const { providerSecret } = await onboard(2);
+    setStore(false);
+
+    // No key at all → 401.
+    await request(app).get('/api/v3/gateway/degraded').expect(401);
+    // Unknown key → 401.
+    await readDegraded('not-a-real-provider-key').expect(401);
+    // A valid provider key is required to read the posture.
+    await readDegraded(providerSecret).expect(200);
+  });
+
+  it('scopes the degraded posture to the caller and never leaks a path (#1975)', async () => {
+    const first = await onboard(2);
+    const second = await onboard(50, { failMode: 'fail_closed' });
+    setStore(false);
+
+    // Only the first provider serves unbilled; the second refuses outright.
+    await paid(first.agentId, first.providerId).expect(200);
+    await paid(second.agentId, second.providerId).expect(503);
+
+    const firstView = await readDegraded(first.providerSecret).expect(200);
+    expect(firstView.body.data.provider).toMatchObject({ providerId: first.providerId, exposureUsed: 2 });
+    // No other provider's entry, no platform totals, no filesystem path.
+    expect(firstView.body.data.providers).toBeUndefined();
+    expect(firstView.body.data.totals).toBeUndefined();
+    expect(firstView.body.data.logPath).toBeUndefined();
+    expect(JSON.stringify(firstView.body)).not.toContain(second.providerId);
+    expect(JSON.stringify(firstView.body)).not.toContain(degradedUsageLog.filePath);
+
+    const secondView = await readDegraded(second.providerSecret).expect(200);
+    expect(secondView.body.data.provider).toMatchObject({ providerId: second.providerId, exposureUsed: 0, rejectedCalls: 1 });
+    expect(JSON.stringify(secondView.body)).not.toContain(first.providerId);
   });
 });
