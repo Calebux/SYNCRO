@@ -34,6 +34,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, vec, Address, Bytes,
     Env, Vec,
@@ -221,6 +224,9 @@ pub enum Error {
     NoPendingAdmin = 1624,
     /// The caller is not the nominated pending admin.
     NotPendingAdmin = 1625,
+    /// A token transfer failed (for example, because a SAC payee lacks a trustline).
+    /// The failed finalize invocation is atomic, so the channel remains retryable.
+    TokenTransferFailed = 1626,
 }
 
 #[contract]
@@ -557,8 +563,10 @@ impl PaymentChannelContract {
         let balance_b = channel.balance_b;
 
         // ── EFFECTS ─────────────────────────────────────────────────────────
-        // Mark closed and persist BEFORE any external call.  A re-entrant
-        // `finalize` call would now fail the `InvalidState` guard above.
+        // Mark closed and persist BEFORE any external call. A re-entrant
+        // `finalize` call would now fail the `InvalidState` guard above. If a
+        // token transfer fails, returning Err rolls back these effects and any
+        // earlier transfers in this invocation, leaving the channel retryable.
         channel.state = ChannelState::Closed;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
 
@@ -571,12 +579,22 @@ impl PaymentChannelContract {
         // Disburse escrowed funds.  Zero-value transfers are skipped.
         let token_client = token::Client::new(&env, &token_addr);
 
-        if balance_a > 0 {
-            token_client.transfer(&env.current_contract_address(), &depositor, &balance_a);
+        if balance_a > 0
+            && !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &depositor, &balance_a),
+                Ok(Ok(()))
+            )
+        {
+            return Err(Error::TokenTransferFailed);
         }
 
-        if balance_b > 0 {
-            token_client.transfer(&env.current_contract_address(), &counterparty, &balance_b);
+        if balance_b > 0
+            && !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &counterparty, &balance_b),
+                Ok(Ok(()))
+            )
+        {
+            return Err(Error::TokenTransferFailed);
         }
 
         // Unused bounty returns to the depositor; a watchtower never claims it
@@ -586,11 +604,12 @@ impl PaymentChannelContract {
         let paid: bool = syncro_common::ttl::persistent_get(&env, &DataKey::BountyPaid(channel_id))
             .unwrap_or(false);
         if bounty > 0 && !paid {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &depositor,
-                &bounty,
-            );
+            if !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &depositor, &bounty),
+                Ok(Ok(()))
+            ) {
+                return Err(Error::TokenTransferFailed);
+            }
         }
 
         Ok(())
@@ -1005,3 +1024,6 @@ mod invariants;
 
 #[cfg(test)]
 mod proof_replay;
+
+#[cfg(test)]
+mod token_matrix;
