@@ -1,7 +1,7 @@
 import request from 'supertest';
 import express from 'express';
 import { Keypair } from '@stellar/stellar-sdk';
-import { createV3GatewayRouter, ProviderDirectory, economicsChallengeNonceStore } from '../src/routes/v3/gateway';
+import { createV3GatewayRouter, ProviderDirectory } from '../src/routes/v3/gateway';
 import { v3GatewayService } from '../src/routes/v3-gateway';
 import {
   generatePaymentChallenge,
@@ -445,7 +445,7 @@ describe('V3 Gateway & Ops Tests', () => {
       defaultApp.use(express.json());
       defaultApp.use('/api/v3/gateway', createV3GatewayRouter());
 
-      const challenge = `syncro-provider-economics:${provider.providerId}:${Date.now()}:default-dir-nonce`;
+      const challenge = `syncro-provider-economics:${provider.providerId}:default-dir-nonce`;
       const signature = Buffer.from(providerKeypair.sign(Buffer.from(challenge))).toString('base64');
 
       const res = await request(defaultApp)
@@ -472,7 +472,7 @@ describe('V3 Gateway & Ops Tests', () => {
       throwingApp.use(express.json());
       throwingApp.use('/api/v3/gateway', createV3GatewayRouter(undefined, { providers: throwingDirectory }));
 
-      const challenge = `syncro-provider-economics:provider_1977:${Date.now()}:nonce`;
+      const challenge = 'syncro-provider-economics:provider_1977:nonce';
       const signature = Buffer.from('not-a-signature').toString('base64');
 
       const res = await request(throwingApp)
