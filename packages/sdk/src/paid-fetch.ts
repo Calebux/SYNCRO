@@ -1,12 +1,28 @@
-import { BudgetExceededError } from './errors';
+import { BudgetAssetMismatchError, BudgetExceededError } from './errors';
 
 export interface BudgetConfig {
   amount: bigint;
   asset: string;
 }
 
+/** Cost and asset quoted by a 402 `PAYMENT-REQUIRED` challenge. */
+export interface PaymentChallenge {
+  amount: bigint;
+  asset: string;
+}
+
 export interface PaidFetchConfig {
   budget?: BudgetConfig;
+  /** Custom fetch implementation (defaults to global fetch). */
+  fetchImpl?: typeof fetch;
+  /**
+   * Produces the headers that authorise the retry of a 402 call. It is only
+   * called after the challenge cost has been reserved against the budget.
+   * Without it, a 402 is returned to the caller unpaid.
+   */
+  signPayment?: (
+    challenge: PaymentChallenge,
+  ) => Promise<Record<string, string>> | Record<string, string>;
   // ...existing config fields are preserved by the surrounding module
   [key: string]: unknown;
 }
@@ -18,6 +34,8 @@ export interface Receipt {
 
 export interface BudgetState {
   spent: bigint;
+  /** Amount held for calls that are signed but not yet settled. */
+  reserved: bigint;
   remaining: bigint;
   asset: string;
 }
@@ -25,30 +43,62 @@ export interface BudgetState {
 interface BudgetTracker {
   config: BudgetConfig;
   spent: bigint;
+  reserved: bigint;
+  /** Set when a receipt arrived in an asset the budget cannot meter. */
+  halted: Receipt | undefined;
 }
 
 function createBudgetTracker(config: BudgetConfig): BudgetTracker {
-  return { config, spent: 0n };
+  return { config, spent: 0n, reserved: 0n, halted: undefined };
 }
 
-function assertWithinBudget(tracker: BudgetTracker, next: Receipt): void {
-  if (next.asset !== tracker.config.asset) {
+/**
+ * Reserve `challenge.amount` against the budget. Fully synchronous, so the
+ * check and the reservation are one atomic step: parallel calls cannot all
+ * pass the check against the same `spent` value.
+ */
+function reserve(tracker: BudgetTracker, challenge: PaymentChallenge): void {
+  if (tracker.halted) {
+    throw new BudgetAssetMismatchError(
+      tracker.config.asset,
+      tracker.halted.asset,
+      'receipt',
+    );
+  }
+  if (challenge.asset !== tracker.config.asset) {
+    throw new BudgetAssetMismatchError(
+      tracker.config.asset,
+      challenge.asset,
+      'challenge',
+    );
+  }
+  if (tracker.spent + tracker.reserved + challenge.amount > tracker.config.amount) {
+    throw new BudgetExceededError(
+      tracker.config.amount,
+      tracker.spent + tracker.reserved,
+      challenge.amount,
+      tracker.config.asset,
+    );
+  }
+  tracker.reserved += challenge.amount;
+}
+
+function release(tracker: BudgetTracker, amount: bigint): void {
+  tracker.reserved -= amount;
+}
+
+/** Replace a reservation with the actual charge from the receipt. */
+function settle(tracker: BudgetTracker, reserved: bigint, receipt: Receipt | undefined): void {
+  release(tracker, reserved);
+  if (!receipt) {
+    // No receipt: assume the quoted cost was charged rather than under-count.
+    tracker.spent += reserved;
     return;
   }
-  const projected = tracker.spent + next.amount;
-  if (projected > tracker.config.amount) {
-    throw new BudgetExceededError({
-      asset: tracker.config.asset,
-      budget: tracker.config.amount,
-      spent: tracker.spent,
-      attempted: next.amount,
-    });
-  }
-}
-
-function recordSpend(tracker: BudgetTracker, receipt: Receipt): void {
   if (receipt.asset !== tracker.config.asset) {
-    return;
+    // Money moved in an asset we cannot meter. Stop all further paid calls.
+    tracker.halted = receipt;
+    throw new BudgetAssetMismatchError(tracker.config.asset, receipt.asset, 'receipt');
   }
   tracker.spent += receipt.amount;
 }
@@ -61,31 +111,47 @@ export interface PaidFetch {
 
 export function createPaidFetch(config: PaidFetchConfig): PaidFetch {
   const tracker = config.budget ? createBudgetTracker(config.budget) : undefined;
+  const fetchImpl = config.fetchImpl ?? fetch;
 
   const paidFetch = (async (
     input: RequestInfo | URL,
     init?: RequestInit,
   ): Promise<Response> => {
-    if (tracker) {
-      // Pre-flight: reject before signing if the next state would cross the budget.
-      // The expected cost is derived from the configured per-call amount when
-      // available; otherwise the receipt-based check below still guards signing.
-      const expected = (config as { amount?: bigint }).amount;
-      if (typeof expected === 'bigint') {
-        assertWithinBudget(tracker, { amount: expected, asset: tracker.config.asset });
-      }
+    const response = await fetchImpl(input, init);
+
+    if (!tracker || response.status !== 402 || !config.signPayment) {
+      return response;
     }
 
-    const response = await fetch(input, init);
-
-    if (tracker) {
-      const receipt = extractReceipt(response);
-      if (receipt) {
-        recordSpend(tracker, receipt);
-      }
+    // The expected cost comes from the challenge itself, never from config.
+    const challenge = parseChallenge(response);
+    if (!challenge) {
+      return response;
     }
 
-    return response;
+    reserve(tracker, challenge);
+
+    let retry: Response;
+    try {
+      const headers = new Headers(init?.headers);
+      const signed = await config.signPayment(challenge);
+      for (const [name, value] of Object.entries(signed)) {
+        headers.set(name, value);
+      }
+      retry = await fetchImpl(input, { ...init, headers });
+    } catch (error) {
+      release(tracker, challenge.amount);
+      throw error;
+    }
+
+    if (retry.status === 402 || !retry.ok) {
+      // Not settled: nothing was charged.
+      release(tracker, challenge.amount);
+      return retry;
+    }
+
+    settle(tracker, challenge.amount, extractReceipt(retry));
+    return retry;
   }) as PaidFetch;
 
   paidFetch.getBudget = (): BudgetState | undefined => {
@@ -94,7 +160,8 @@ export function createPaidFetch(config: PaidFetchConfig): PaidFetch {
     }
     return {
       spent: tracker.spent,
-      remaining: tracker.config.amount - tracker.spent,
+      reserved: tracker.reserved,
+      remaining: tracker.config.amount - tracker.spent - tracker.reserved,
       asset: tracker.config.asset,
     };
   };
@@ -102,10 +169,49 @@ export function createPaidFetch(config: PaidFetchConfig): PaidFetch {
   paidFetch.resetBudget = (): void => {
     if (tracker) {
       tracker.spent = 0n;
+      tracker.halted = undefined;
     }
   };
 
   return paidFetch;
+}
+
+const UINT_PATTERN = /^\d+$/;
+
+function decodeBase64Json(value: string): unknown {
+  const binary = atob(value);
+  const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+  return JSON.parse(new TextDecoder().decode(bytes));
+}
+
+/** Read the quoted cost from the 402 `PAYMENT-REQUIRED` header, or undefined if unusable. */
+function parseChallenge(response: Response): PaymentChallenge | undefined {
+  const header = response.headers.get('PAYMENT-REQUIRED');
+  if (!header) {
+    return undefined;
+  }
+  try {
+    const parsed = decodeBase64Json(header) as {
+      amount?: unknown;
+      settlementAsset?: unknown;
+      accepts?: Array<{ amount?: unknown; asset?: unknown }>;
+    };
+    const accepted = parsed.accepts?.[0];
+    const amount = accepted ? accepted.amount : parsed.amount;
+    const asset = accepted ? accepted.asset : parsed.settlementAsset;
+    if (
+      typeof amount !== 'string' ||
+      !UINT_PATTERN.test(amount) ||
+      typeof asset !== 'string' ||
+      asset.length === 0
+    ) {
+      return undefined;
+    }
+    const cost = BigInt(amount);
+    return cost > 0n ? { amount: cost, asset } : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function extractReceipt(response: Response): Receipt | undefined {
