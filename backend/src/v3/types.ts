@@ -121,7 +121,21 @@ export type ScopeRejectionCode =
   | 'missing_scope'
   | 'grant_expired'
   | 'grant_revoked'
+  | 'grant_not_found'
   | 'registry_unavailable';
+
+/**
+ * The agent registry answered, and the agent has no grant: never registered,
+ * or revoked (revocation removes the on-chain entry). This is an auth
+ * failure, not a registry outage, so the enforcer maps it to
+ * `grant_not_found` rather than `registry_unavailable`.
+ */
+export class GrantNotFoundError extends Error {
+  constructor(readonly agentId: string) {
+    super('grant not found');
+    this.name = 'GrantNotFoundError';
+  }
+}
 
 export class ScopeRejectionError extends Error {
   readonly code: ScopeRejectionCode;

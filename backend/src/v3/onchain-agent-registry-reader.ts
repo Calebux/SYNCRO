@@ -1,5 +1,5 @@
 import { AgentRegistryReader } from './scope-enforcer';
-import { AgentRegistryGrant } from './types';
+import { AgentRegistryGrant, GrantNotFoundError } from './types';
 
 /**
  * Raw record as returned by the `agent-registry` contract.
@@ -46,8 +46,9 @@ export function scopeMaskToScopes(
  * into `AgentRegistryGrant.expiresAt`, so `ScopeEnforcer` rejects expired
  * agents with `grant_expired`.
  *
- * Revocation removes the on-chain entry, so a missing record surfaces as an
- * error (the enforcer fails closed on any reader error).
+ * Revocation removes the on-chain entry, so a missing record surfaces as a
+ * `GrantNotFoundError`, which the enforcer rejects as `grant_not_found` (403).
+ * Transport and RPC errors propagate as-is and become `registry_unavailable`.
  */
 export class OnChainAgentRegistryReader implements AgentRegistryReader {
   constructor(
@@ -58,7 +59,7 @@ export class OnChainAgentRegistryReader implements AgentRegistryReader {
   async getGrant(agentId: string): Promise<AgentRegistryGrant> {
     const record = await this.source.getAgent(agentId);
     if (!record) {
-      throw new Error('grant not found');
+      throw new GrantNotFoundError(agentId);
     }
     return {
       agentId,
