@@ -18,7 +18,7 @@ import {
 } from './provider-store';
 import { ReceiptService } from './receipt-service';
 import { AgentRegistryReader, ScopeEnforcer } from './scope-enforcer';
-import { auditProviderPayoutAddressChanged } from '../services/audit-service';
+import { auditProviderPayoutAddressChanged, auditOperatorOverride } from '../services/audit-service';
 import { v3NotificationDispatch } from '../services/v3-notification-dispatch';
 import {
   AgentRegistryGrant,
@@ -267,6 +267,9 @@ export class V3GatewayService {
     const provider = this.providers.readProvider(input.providerId);
     await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress },
       after: { payoutAddress: change.newAddress, challengeId: change.challengeId, status: 'pending', requestedAt: change.requestedAt, coolsDownUntil: change.coolsDownUntil },
     });
@@ -296,6 +299,9 @@ export class V3GatewayService {
     const change = this.providers.cancelPendingPayoutChange(input);
     await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress, status: 'pending' },
       after: { payoutAddress: change.newAddress, status: 'cancelled', cancelledAt: new Date().toISOString() },
     });
@@ -315,6 +321,37 @@ export class V3GatewayService {
   }
 
   /**
+   * Operator-only override (#1971): shorten a pending payout change's
+   * cooling-off window and record who did it. `coolingOffMs` must already be
+   * floored by the caller — this never lengthens an existing window.
+   */
+  async shortenPendingPayoutChangeCoolingOff(input: {
+    changeId: string;
+    coolingOffMs: number;
+    operatorId: string;
+    reason: string;
+    ipAddress?: string;
+    userAgent?: string;
+  }): Promise<PendingPayoutChange> {
+    const beforeCoolsDownUntil = this.providers.getPendingPayoutChangeById(input.changeId)?.coolsDownUntil;
+    const change = this.providers.shortenPendingPayoutChangeCoolingOff({
+      changeId: input.changeId,
+      coolingOffMs: input.coolingOffMs,
+    });
+    await auditOperatorOverride(input.operatorId, {
+      overrideType: 'payout_change_cooling_off_shortened',
+      targetResourceType: 'payout_change',
+      targetResourceId: change.changeId,
+      reason: input.reason,
+      before: beforeCoolsDownUntil ? { coolsDownUntil: beforeCoolsDownUntil } : undefined,
+      after: { coolsDownUntil: change.coolsDownUntil, coolingOffMs: input.coolingOffMs },
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+    });
+    return change;
+  }
+
+  /**
    * Apply a pending payout address change after the cooling-off
    * window. New settlements after this point go to the new address.
    */
@@ -327,8 +364,11 @@ export class V3GatewayService {
     }
     const provider = this.providers.readProvider(input.providerId);
     const appliedProvider = this.providers.applyPendingPayoutChange(input);
-    await auditProviderPayoutAddressChanged(input.providerId, {
+    await auditProviderPayoutAddressChanged(input.requestedBy, {
       providerId: input.providerId,
+      ipAddress: input.ipAddress,
+      userAgent: input.userAgent,
+      correlationId: input.correlationId,
       before: { payoutAddress: change.oldAddress },
       after: { payoutAddress: change.newAddress, status: 'applied', appliedAt: new Date().toISOString() },
     });
@@ -508,7 +548,7 @@ export class V3GatewayService {
       throw new PaidCallRequestError('route has no applicable rate-card version');
     }
     const upperBoundUnits = rateCard.maxBillableUnits;
-    const upperBoundStroops = calculateChargeStroops(rateCard.priceStroops, upperBoundUnits);
+    const upperBoundStroops = calculateChargeStroops(rateCard.priceStroops, upperBoundUnits, rateCard);
 
     // -----------------------------------------------------------------------
     // 1. Degraded admission — decide what happens if the counter store is
@@ -535,23 +575,21 @@ export class V3GatewayService {
     //    An overage here is "out of funds" (402), the mirror image of the
     //    "slow down" (429) raised above — the agent can tell the two apart.
     // -----------------------------------------------------------------------
-    let reservation: MeterReservation;
-    try {
-      reservation = this.meter.reserve(
-        input.agentId,
-        route.scopeKey,
-        upperBoundStroops,
-      );
-    } catch (err) {
-      if (err instanceof OverageError) {
-        throw new MeterInsufficientFundsError(
-          route.scopeKey,
-          err.available ?? 0,
-          err.needed ?? upperBoundStroops,
-          err.limit ?? 0,
-        );
+    let reservation: MeterReservation | null = null;
+    if (upperBoundStroops > 0) {
+      try {
+        reservation = this.meter.reserve(input.agentId, route.scopeKey, upperBoundStroops);
+      } catch (err) {
+        if (err instanceof OverageError) {
+          throw new MeterInsufficientFundsError(
+            route.scopeKey,
+            err.available ?? 0,
+            err.needed ?? upperBoundStroops,
+            err.limit ?? 0,
+          );
+        }
+        throw err;
       }
-      throw err;
     }
 
     let upstream: UpstreamResult;
@@ -570,7 +608,7 @@ export class V3GatewayService {
       //     charge for it either — we simply release the reservation and let
       //     the caller decide on retry policy.
       // -----------------------------------------------------------------------
-      this.meter.release(reservation.id);
+      if (reservation) this.meter.release(reservation.id);
       // Nothing was served, so the unbilled headroom goes back to the pool.
       this.degraded?.rollback(admission?.holdId ?? null);
       // The provider's upstream is an external dependency we do not control:
@@ -584,11 +622,11 @@ export class V3GatewayService {
     const measuredQuantity = extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body);
     const actualUnits = roundBillableUnits(measuredQuantity);
     if (actualUnits > upperBoundUnits) {
-      this.meter.commit(reservation.id, upperBoundStroops);
+      if (reservation) this.meter.commit(reservation.id, upperBoundStroops);
       throw new PaidCallRequestError('measured usage exceeded the route admission maximum');
     }
-    const amount = calculateChargeStroops(rateCard.priceStroops, actualUnits);
-    this.meter.commit(reservation.id, amount);
+    const amount = calculateChargeStroops(rateCard.priceStroops, actualUnits, rateCard);
+    if (reservation) this.meter.commit(reservation.id, amount);
 
     const meteredAt = admittedAt;
 
@@ -622,6 +660,7 @@ export class V3GatewayService {
       status: 'unsettled',
       meteredAt,
       channelId: input.channelId,
+      agentId: input.agentId,
     };
     this.providers.recordSettlement(settlement);
 
@@ -637,7 +676,7 @@ export class V3GatewayService {
         providerId: provider.providerId,
         principal: input.agentId,
         route: route.scopeKey,
-        reservationId: reservation.id,
+        reservationId: reservation?.id ?? `free_${receipt.receiptId}`,
         receiptId: receipt.receiptId,
         units: actualUnits,
         amount,
@@ -658,7 +697,7 @@ export class V3GatewayService {
         ? this.receipts.encodeHeaderValue(receipt)
         : null,
       meterReading,
-      meterDegraded: reservation.degraded || (admission?.degraded ?? false),
+      meterDegraded: (reservation?.degraded ?? false) || (admission?.degraded ?? false),
       degradedAdmission: admission,
     };
   }
