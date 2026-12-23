@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import logger from './logger';
 import { loadManifestIntoEnv } from '../utils/manifest';
+import { MIN_PAYOUT_COOLING_OFF_MS } from '../constants/payout';
 
 // Best-effort manifest load before any validation/parsing.
 try {
@@ -109,6 +110,9 @@ export const envSchema = z.object({
   STEALTH_SCANNER_ENABLED: z.string().default('false'),
   CSP_INTERNAL_TOKEN: z.string().optional(),
   RENEWAL_LOCK_TTL_MS: z.string().default('300000'),
+  // Provider payout address change cooling-off window (issue #1971). Server-side
+  // only: callers never choose it. Floored at boot to MIN_PAYOUT_COOLING_OFF_MS.
+  PAYOUT_CHANGE_COOLING_OFF_MS: z.string().default('86400000'),
 
   // Payment channels & secrets
   CHANNEL_SIGNING_SECRET: z.string().default('dev-channel-secret'),
@@ -282,6 +286,18 @@ export function validateEnv(): Readonly<BackendEnv> {
   }
 
   const data = result.data;
+
+  // ── Boot-time minimums ─────────────────────────────────────────────────
+  // The payout cooling-off window is a safety delay (#1610) that callers can
+  // never shorten (#1971); refuse to boot on a value below the floor.
+  const payoutCoolingOffMs = Number(data.PAYOUT_CHANGE_COOLING_OFF_MS);
+  if (!Number.isFinite(payoutCoolingOffMs) || payoutCoolingOffMs < MIN_PAYOUT_COOLING_OFF_MS) {
+    logger.error(
+      `\n❌ PAYOUT_CHANGE_COOLING_OFF_MS must be a number >= ${MIN_PAYOUT_COOLING_OFF_MS} ms ` +
+        `(got "${data.PAYOUT_CHANGE_COOLING_OFF_MS}"). Refusing to start.\n`,
+    );
+    process.exit(1);
+  }
 
   // ── Production safety checks ───────────────────────────────────────────
   if (data.NODE_ENV === 'production') {

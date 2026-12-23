@@ -56,8 +56,10 @@ function defaultProviderDirectory(): ProviderDirectory {
   // Lazy require keeps the v3 lifecycle module out of this router's imports
   // until the endpoint that needs it is actually called.
   const load = (): ProviderDirectory => {
+    // This file is routes/v3/gateway.ts; the registry lives one level up in
+    // routes/v3-gateway.ts (#1977 — `./v3-gateway` resolved to routes/v3/v3-gateway).
     // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { v3GatewayService } = require('./v3-gateway') as {
+    const { v3GatewayService } = require('../v3-gateway') as {
       v3GatewayService: { readProvider(providerId: string): { payoutAddress: string } };
     };
     return {
@@ -90,52 +92,59 @@ const OPERATOR_ROLES: UserRole[] = ['owner', 'operator', 'admin'];
  */
 function makeEconomicsAuthorizer(providers: ProviderDirectory) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
-    const providerId = req.params.providerId;
-
-    // Optional auth: continues silently when no credentials are supplied so a
-    // provider can instead prove ownership with a signed challenge below.
-    await optionalAuthenticate(req, res, () => {});
-
-    if (req.user && OPERATOR_ROLES.includes(req.user.role)) {
-      next();
-      return;
-    }
-
-    // Fall back to proof of payout-address control for the owning provider.
-    const challenge = req.header('x-syncro-provider-challenge') ?? '';
-    const signature = req.header('x-syncro-provider-signature') ?? '';
-    if (!challenge || !signature) {
-      res.status(403).json({ error: 'Forbidden', message: 'Not authorized for this provider' });
-      return;
-    }
-
-    if (!challenge.startsWith(`${ECONOMICS_CHALLENGE_PREFIX}${providerId}:`)) {
-      res.status(403).json({ error: 'Forbidden', message: 'Challenge is not bound to this provider' });
-      return;
-    }
-
-    const payoutAddress = providers.payoutAddressOf(providerId);
-    if (!payoutAddress) {
-      res.status(404).json({ error: 'Not Found', message: 'Provider not found' });
-      return;
-    }
-
-    let verified = false;
     try {
-      verified = Keypair.fromPublicKey(payoutAddress).verify(
-        Buffer.from(challenge),
-        Buffer.from(signature, 'base64'),
-      );
-    } catch {
-      verified = false;
-    }
+      const providerId = req.params.providerId;
 
-    if (!verified) {
-      res.status(403).json({ error: 'Forbidden', message: 'Invalid provider signature' });
-      return;
-    }
+      // Optional auth: continues silently when no credentials are supplied so a
+      // provider can instead prove ownership with a signed challenge below.
+      await optionalAuthenticate(req, res, () => {});
 
-    next();
+      if (req.user && OPERATOR_ROLES.includes(req.user.role)) {
+        next();
+        return;
+      }
+
+      // Fall back to proof of payout-address control for the owning provider.
+      const challenge = req.header('x-syncro-provider-challenge') ?? '';
+      const signature = req.header('x-syncro-provider-signature') ?? '';
+      if (!challenge || !signature) {
+        res.status(403).json({ error: 'Forbidden', message: 'Not authorized for this provider' });
+        return;
+      }
+
+      if (!challenge.startsWith(`${ECONOMICS_CHALLENGE_PREFIX}${providerId}:`)) {
+        res.status(403).json({ error: 'Forbidden', message: 'Challenge is not bound to this provider' });
+        return;
+      }
+
+      const payoutAddress = providers.payoutAddressOf(providerId);
+      if (!payoutAddress) {
+        res.status(404).json({ error: 'Not Found', message: 'Provider not found' });
+        return;
+      }
+
+      let verified = false;
+      try {
+        verified = Keypair.fromPublicKey(payoutAddress).verify(
+          Buffer.from(challenge),
+          Buffer.from(signature, 'base64'),
+        );
+      } catch {
+        verified = false;
+      }
+
+      if (!verified) {
+        res.status(403).json({ error: 'Forbidden', message: 'Invalid provider signature' });
+        return;
+      }
+
+      next();
+    } catch (error) {
+      // The authorizer is async and the provider directory (or anything else
+      // it reaches) can throw — a bad lazy require, a dead registry, etc.
+      // Forward it so the request fails fast instead of hanging (#1977).
+      next(error);
+    }
   };
 }
 
