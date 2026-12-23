@@ -40,11 +40,17 @@ packages must have a manifest + `.env.example` that agree; no-env packages must
 `JWT_SECRET`, `ADMIN_API_KEY`,
 `STELLAR_NETWORK_URL`, `SOROBAN_CONTRACT_ADDRESS`.
 
+For managed sponsored agent wallets (issue #1858), set `SPONSORED_AGENT_ACCOUNTS_ENABLED=true`, `STELLAR_USDC_ISSUER`, and a funded `STELLAR_SPONSOR_SECRET_KEY` (or `STELLAR_SECRET_KEY`). Store generated agent signing keys with AWS Secrets Manager or Vault in production; keep the feature disabled until the network-specific USDC issuer and sponsor account are verified.
+
 `STRIPE_*` are optional (payments can be disabled); `PORT`, `NODE_ENV`,
 `FRONTEND_URL`, and the feature flags have defaults. The full list lives in
 `backend/scripts/env.manifest.js`. Production additionally enforces mainnet
 Stellar settings — see `backend/src/config/env.ts` and
 [blockchain-feature-flags.md](./blockchain-feature-flags.md).
+
+Provider usage analytics delivery is optional. Set both
+`PROVIDER_USAGE_WEBHOOK_URL` and `PROVIDER_USAGE_WEBHOOK_SECRET` to enable the
+outbox dispatcher. The endpoint must be HTTPS outside local development.
 
 ### Backend cache tuning (issue #1092)
 
@@ -61,6 +67,15 @@ variables are optional with safe defaults and are documented in
 
 Jitter and SWR factors are shared by both services through `RedisCacheAdapter`.
 Set `EXCHANGE_RATE_CACHE_SWR_FACTOR=0` to disable stale-while-revalidate.
+
+### Backend payout safety (issue #1971)
+
+`PAYOUT_CHANGE_COOLING_OFF_MS` is the server-side cooling-off window for
+provider payout-address changes. Callers **never** supply it — a provider key,
+stolen or not, cannot shorten the delay introduced for #1610. Defaults to
+`86400000` (24 h); the server refuses to boot with a value below the `3600000`
+(1 h) floor. Operators may shorten an individual in-flight window through the
+audited `POST /api/admin/payout-changes/{changeId}/cooling-off` endpoint.
 
 ### Client (required to build — `client/scripts/env.manifest.js`)
 
