@@ -499,64 +499,17 @@ impl AgentRegistry {
         Self::require_scope(env, agent, scopes)
     }
 
-    /// Publish a provider's immutable rate-card version commitment.
-    pub fn publish_rate_card(
-        env: Env,
-        provider: Address,
-        version: u64,
-        hash: Bytes,
-    ) -> Result<(), Error> {
-        Self::require_initialized(&env)?;
-        provider.require_auth();
-
-        if version == 0 {
-            return Err(Error::InvalidRateCardVersion);
-        }
-        if hash.is_empty() {
-            return Err(Error::InvalidRateCardHash);
-        }
-
-        let key = DataKey::ProviderRateCards(provider.clone());
-        let mut history: Vec<RateCardCommitment> = syncro_common::ttl::persistent_get(&env, &key)
-            .unwrap_or(Vec::new(&env));
-
-        for entry in history.iter() {
-            if entry.version == version {
-                return Err(Error::RateCardVersionAlreadyPublished);
-            }
-        }
-
-        history.push_back(RateCardCommitment {
-            provider: provider.clone(),
-            version,
-            hash: hash.clone(),
-            published_at: env.ledger().timestamp(),
-        });
-        syncro_common::ttl::persistent_set(&env, &key, &history);
-
-        env.events().publish(
-            (symbol_short!("rate_card"), symbol_short!("published")),
-            (provider, version, hash),
-        );
-        Ok(())
+    /// Returns the contract version.
+    /// Incremented when the implementation changes (used for deployments).
+    pub fn version(_env: Env) -> u32 {
+        syncro_common::version(&_env)
     }
 
-    /// Return one published rate-card commitment by provider and version.
-    pub fn get_rate_card(env: Env, provider: Address, version: u64) -> Option<RateCardCommitment> {
-        let history: Vec<RateCardCommitment> = syncro_common::ttl::persistent_get(
-            &env,
-            &DataKey::ProviderRateCards(provider),
-        )?;
-        history.iter().find(|entry| entry.version == version)
-    }
-
-    /// Return every published rate-card version for a provider, in publication order.
-    pub fn get_rate_card_history(env: Env, provider: Address) -> Vec<RateCardCommitment> {
-        syncro_common::ttl::persistent_get(
-            &env,
-            &DataKey::ProviderRateCards(provider),
-        )
-        .unwrap_or(Vec::new(&env))
+    /// Returns the contract interface version.
+    /// Incremented when public methods or error handling changes.
+    /// Used to detect API mismatches at runtime.
+    pub fn interface_version(_env: Env) -> u32 {
+        syncro_common::interface_version_call(&_env)
     }
 }
 
