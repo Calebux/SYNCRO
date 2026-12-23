@@ -45,6 +45,7 @@ export type {
 export {
   decodeReceiptHeader,
   verifyReceipt,
+  verifyReceiptRateCardHash,
 } from "./receipts.js";
 
 export {

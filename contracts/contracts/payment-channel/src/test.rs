@@ -954,13 +954,25 @@ fn neg_finalize_wrong_state() {
 }
 
 #[test]
-fn neg_top_up_unauthorized() {
-    let (env, _a, depositor, counterparty, token, _t) = setup();
+fn sponsor_top_up_is_paid_to_depositor_on_close() {
+    let (env, _a, depositor, counterparty, token, token_client) = setup();
     let client = register_contract(&env);
-    let stranger = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    let asset_admin = StellarAssetClient::new(&env, &token);
+    asset_admin.mint(&sponsor, &1_000i128);
     let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
-    let result = client.try_top_up(&channel_id, &10, &stranger);
-    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    let sponsor_before = token_client.balance(&sponsor);
+    let depositor_before_close = token_client.balance(&depositor);
+    client.top_up(&channel_id, &50, &sponsor);
+    assert_eq!(token_client.balance(&sponsor), sponsor_before - 50);
+
+    client.initiate_close(&channel_id, &150, &0, &1, &depositor);
+    let closing = client.get_channel(&channel_id).unwrap();
+    env.ledger().set_timestamp(closing.dispute_deadline + 1);
+    client.finalize(&channel_id, &1);
+
+    assert_eq!(token_client.balance(&depositor), depositor_before_close + 150);
 }
 
 #[test]

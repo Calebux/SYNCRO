@@ -806,3 +806,27 @@ fn test_admin_emergency_revoke_emits_distinct_event() {
     assert!(!client.is_authorized(&agent));
     assert_eq!(client.get_principal(&agent), None);
 }
+
+#[test]
+fn test_publish_rate_card_history_and_lookup() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let contract_id = env.register_contract(None, AgentRegistry);
+    let client = AgentRegistryClient::new(&env, &contract_id);
+
+    let admin = Address::generate(&env);
+    let provider = Address::generate(&env);
+    client.init(&admin);
+
+    let hash_v1 = soroban_sdk::Bytes::from_array(&env, &[1u8; 32]);
+    let hash_v2 = soroban_sdk::Bytes::from_array(&env, &[2u8; 32]);
+    client.publish_rate_card(&provider, &1, &hash_v1);
+    client.publish_rate_card(&provider, &2, &hash_v2);
+
+    let v1 = client.get_rate_card(&provider, &1).unwrap();
+    assert_eq!(v1.hash, hash_v1);
+    assert_eq!(client.get_rate_card_history(&provider).len(), 2);
+
+    let duplicate = client.try_publish_rate_card(&provider, &1, &hash_v2);
+    assert_eq!(duplicate, Err(Ok(Error::RateCardVersionAlreadyPublished)));
+}

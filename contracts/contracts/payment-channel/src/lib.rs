@@ -34,6 +34,9 @@
 
 #![no_std]
 
+#[cfg(test)]
+extern crate std;
+
 use soroban_sdk::{
     contract, contracterror, contractimpl, contracttype, symbol_short, token, vec, Address, Bytes,
     Env, Vec,
@@ -221,6 +224,9 @@ pub enum Error {
     NoPendingAdmin = 1624,
     /// The caller is not the nominated pending admin.
     NotPendingAdmin = 1625,
+    /// A token transfer failed (for example, because a SAC payee lacks a trustline).
+    /// The failed finalize invocation is atomic, so the channel remains retryable.
+    TokenTransferFailed = 1626,
 }
 
 #[contract]
@@ -557,8 +563,10 @@ impl PaymentChannelContract {
         let balance_b = channel.balance_b;
 
         // ── EFFECTS ─────────────────────────────────────────────────────────
-        // Mark closed and persist BEFORE any external call.  A re-entrant
-        // `finalize` call would now fail the `InvalidState` guard above.
+        // Mark closed and persist BEFORE any external call. A re-entrant
+        // `finalize` call would now fail the `InvalidState` guard above. If a
+        // token transfer fails, returning Err rolls back these effects and any
+        // earlier transfers in this invocation, leaving the channel retryable.
         channel.state = ChannelState::Closed;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
 
@@ -571,12 +579,22 @@ impl PaymentChannelContract {
         // Disburse escrowed funds.  Zero-value transfers are skipped.
         let token_client = token::Client::new(&env, &token_addr);
 
-        if balance_a > 0 {
-            token_client.transfer(&env.current_contract_address(), &depositor, &balance_a);
+        if balance_a > 0
+            && !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &depositor, &balance_a),
+                Ok(Ok(()))
+            )
+        {
+            return Err(Error::TokenTransferFailed);
         }
 
-        if balance_b > 0 {
-            token_client.transfer(&env.current_contract_address(), &counterparty, &balance_b);
+        if balance_b > 0
+            && !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &counterparty, &balance_b),
+                Ok(Ok(()))
+            )
+        {
+            return Err(Error::TokenTransferFailed);
         }
 
         // Unused bounty returns to the depositor; a watchtower never claims it
@@ -586,22 +604,27 @@ impl PaymentChannelContract {
         let paid: bool = syncro_common::ttl::persistent_get(&env, &DataKey::BountyPaid(channel_id))
             .unwrap_or(false);
         if bounty > 0 && !paid {
-            token_client.transfer(
-                &env.current_contract_address(),
-                &depositor,
-                &bounty,
-            );
+            if !matches!(
+                token_client.try_transfer(&env.current_contract_address(), &depositor, &bounty),
+                Ok(Ok(()))
+            ) {
+                return Err(Error::TokenTransferFailed);
+            }
         }
 
         Ok(())
     }
 
-    /// Add more funds to an open channel (depositor side only).
+    /// Add funds to an open channel from any authorized funder.
+    ///
+    /// Top-ups are credited to `balance_a`, so any remaining balance is paid
+    /// to the depositor on close. A sponsor does not acquire a separate claim
+    /// to its contribution. The `toppedup` event records the funder address.
     pub fn top_up(
         env: Env,
         channel_id: u64,
         amount: i128,
-        depositor: Address,
+        funder: Address,
     ) -> Result<(), Error> {
         let mut channel: PaymentChannel = syncro_common::ttl::persistent_get(&env, &DataKey::Channel(channel_id))
             .ok_or(Error::ChannelNotFound)?;
@@ -613,10 +636,7 @@ impl PaymentChannelContract {
             return Err(Error::InvalidAmount);
         }
 
-        depositor.require_auth();
-        if depositor != channel.depositor {
-            return Err(Error::Unauthorized);
-        }
+        funder.require_auth();
 
         let token_addr = channel.token.clone();
 
@@ -626,12 +646,12 @@ impl PaymentChannelContract {
 
         env.events().publish(
             (symbol_short!("channel"), symbol_short!("toppedup")),
-            (channel_id, amount),
+            (channel_id, amount, funder.clone()),
         );
 
         // ── INTERACTIONS ─────────────────────────────────────────────────────
         let token_client = token::Client::new(&env, &token_addr);
-        token_client.transfer(&depositor, &env.current_contract_address(), &amount);
+        token_client.transfer(&funder, &env.current_contract_address(), &amount);
 
         Ok(())
     }
@@ -1004,3 +1024,6 @@ mod invariants;
 
 #[cfg(test)]
 mod proof_replay;
+
+#[cfg(test)]
+mod token_matrix;

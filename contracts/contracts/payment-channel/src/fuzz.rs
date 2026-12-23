@@ -153,20 +153,21 @@ proptest! {
     }
 
     #[test]
-    fn fuzz_unauthorized_top_up_rejected(
+    fn fuzz_sponsor_top_up_accepted(
         deposit in 1i128..=1_000_000i128,
         top_up_amount in 1i128..=100_000i128,
     ) {
-        let (_env, client, depositor, counterparty, _admin, token) = fuzz_setup();
+        let (env, client, depositor, counterparty, _admin, token) = fuzz_setup();
         let channel_id = client.open_channel(&depositor, &counterparty, &token, &deposit, &W);
+        StellarAssetClient::new(&env, &token).mint(&counterparty, &top_up_amount);
 
         let result = catch_unwind(AssertUnwindSafe(|| {
             client.top_up(&channel_id, &top_up_amount, &counterparty);
         }));
-        prop_assert!(result.is_err(), "unauthorized top-up must be rejected");
+        prop_assert!(result.is_ok(), "a funded sponsor should be allowed to top up");
 
         let channel = client.get_channel(&channel_id).unwrap();
-        prop_assert_eq!(channel.balance_a, deposit);
+        prop_assert_eq!(channel.balance_a, deposit + top_up_amount);
     }
 
     #[test]

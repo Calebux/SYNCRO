@@ -53,6 +53,7 @@ export interface PaidReceiptPayload {
   timestamp: string;
   signerPublicKey: string;
   keyId: string;
+  rateCardHash?: string;
 }
 
 export interface PaidReceipt extends PaidReceiptPayload {

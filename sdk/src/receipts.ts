@@ -58,6 +58,7 @@ export function verifyReceiptWithKeyRotation(
     quantity: receipt.quantity,
     amount: receipt.amount,
     rateCardVersion: receipt.rateCardVersion,
+    ...(receipt.rateCardHash === undefined ? {} : { rateCardHash: receipt.rateCardHash }),
     exchangeRate: receipt.exchangeRate,
     channelId: receipt.channelId,
     stateNonce: receipt.stateNonce,
@@ -77,5 +78,11 @@ export function verifyReceiptWithKeyRotation(
   } catch {
     return { ok: false, reason: 'bad_signature' };
   }
+}
+
+export function verifyReceiptRateCardHash(receipt: PaidReceipt, committedHash: string): boolean {
+  return typeof receipt.rateCardHash === 'string'
+    && receipt.rateCardHash.length > 0
+    && receipt.rateCardHash === committedHash;
 }
 
