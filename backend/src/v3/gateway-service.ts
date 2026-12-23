@@ -5,6 +5,7 @@ import type { RateLimiter } from '../../../packages/metering/src/rate-limit';
 import { OverageError } from '../../../packages/metering/src/errors';
 import {
   InMemoryProviderStore,
+  IssuedProviderCredential,
   assertNetworkForMode,
   RecordSettlementInput,
   RegisterProviderInput,
@@ -210,10 +211,19 @@ export class V3GatewayService {
     private readonly rateLimiter?: RateLimiter,
   ) {}
 
-  registerProvider(input: RegisterProviderInput): ProviderRegistration {
-    const provider = this.providers.registerProvider(input);
-    this.degraded?.setPolicy(provider.providerId, provider.degradedMode);
-    return provider;
+  registerProvider(input: RegisterProviderInput): IssuedProviderCredential {
+    const issued = this.providers.registerProvider(input);
+    this.degraded?.setPolicy(issued.provider.providerId, issued.provider.degradedMode);
+    return issued;
+  }
+
+  /**
+   * Rotate this provider's authentication key (#1974). Issues a new key and
+   * keeps the current one valid for a grace window so the provider can roll it
+   * out without downtime. The new plaintext key is returned exactly once.
+   */
+  rotateProviderSecret(providerId: string, graceMs?: number): IssuedProviderCredential {
+    return this.providers.rotateProviderSecret(providerId, graceMs);
   }
 
   /**

@@ -71,7 +71,7 @@ function newWorld(): DurableWorld {
 function setupVolatile(): Volatile {
   const providers = new InMemoryProviderStore();
   const receipts = new ReceiptService();
-  const provider = providers.registerProvider({
+  const { provider } = providers.registerProvider({
     identity: 'chaos-provider',
     payoutAddress: 'GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF',
     upstreamBaseUrl: 'https://upstream.example',

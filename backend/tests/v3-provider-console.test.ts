@@ -234,7 +234,7 @@ describe('provider console reads', () => {
 describe('rate card applicability', () => {
   it('prices a call with the version in force at meter time', () => {
     const store = new InMemoryProviderStore();
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'provider-a',
       payoutAddress: 'GADDRESS',
       upstreamBaseUrl: 'https://provider.example',
@@ -262,7 +262,7 @@ describe('rate card applicability', () => {
 
   it('sums settled, unsettled, and in-dispute amounts in separate buckets', () => {
     const store = new InMemoryProviderStore();
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'provider-a',
       payoutAddress: 'GADDRESS',
       upstreamBaseUrl: 'https://provider.example',
@@ -298,7 +298,7 @@ describe('rate card applicability', () => {
 
   it('keeps tier schedules immutable across rate-card revisions', () => {
     const store = new InMemoryProviderStore();
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'tiered-provider',
       payoutAddress: 'GADDRESS',
       upstreamBaseUrl: 'https://provider.example',

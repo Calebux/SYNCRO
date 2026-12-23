@@ -105,7 +105,7 @@ describe('Provider route audit events (issue #1700)', () => {
       seen.push(event);
     });
 
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'provider-1',
       payoutAddress: 'GABC',
       upstreamBaseUrl: 'https://example.com',
@@ -159,7 +159,7 @@ describe('Provider route audit events (issue #1700)', () => {
       seen.push(event);
     });
 
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'provider-1',
       payoutAddress: 'GABC',
       upstreamBaseUrl: 'https://example.com',
