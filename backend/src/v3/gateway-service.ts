@@ -262,6 +262,16 @@ export class V3GatewayService {
    * cooling-off window, during which settlements continue to the
    * old address.
    */
+  /** Issue a one-time challenge the new payout address must sign. */
+  createPayoutChangeChallenge(providerId: string, newAddress: string) {
+    return this.providers.issuePayoutChangeChallenge(providerId, newAddress);
+  }
+
+  /** Verify the new address signed its payout-change challenge. */
+  verifyPayoutChangeChallenge(providerId: string, challengeId: string, signatureBase64: string): void {
+    this.providers.verifyPayoutChangeChallenge(providerId, challengeId, signatureBase64);
+  }
+
   async createPendingPayoutChange(input: CreatePayoutChangeInput): Promise<PendingPayoutChange> {
     const change = this.providers.createPendingPayoutChange(input);
     const provider = this.providers.readProvider(input.providerId);
