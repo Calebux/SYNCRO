@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { verifyReceipt } from '../src/receipts.js';
+import { verifyReceipt, verifyReceiptRateCardHash } from '../src/receipts.js';
 import type { PaidReceipt } from '../src/types.js';
 
 const fixture = JSON.parse(
@@ -15,5 +15,11 @@ describe('shared paid receipt contract', () => {
     expect(fixture.channelId).toBeTruthy();
     expect(fixture.stateNonce).toBe(17);
     expect(verifyReceipt(fixture)).toBe(true);
+  });
+
+  it('matches a receipt rate-card hash against the committed chain hash', () => {
+    const receipt = { ...fixture, rateCardHash: 'abc123' };
+    expect(verifyReceiptRateCardHash(receipt, 'abc123')).toBe(true);
+    expect(verifyReceiptRateCardHash(receipt, 'def456')).toBe(false);
   });
 });

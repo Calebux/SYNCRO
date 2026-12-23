@@ -1,6 +1,6 @@
 #![no_std]
 use soroban_sdk::{
-    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Env,
+    contract, contracterror, contractimpl, contracttype, symbol_short, Address, Bytes, Env, Vec,
 };
 use syncro_contract_common as syncro_common;
 
@@ -20,6 +20,12 @@ pub enum Error {
     AuthorityExpired = 9,
     /// The requested expiry is not strictly in the future (issue #1656).
     InvalidExpiry = 10,
+    /// The requested rate-card version is not positive.
+    InvalidRateCardVersion = 11,
+    /// A non-empty hash is required for each rate-card commitment.
+    InvalidRateCardHash = 12,
+    /// A provider has already published this rate-card version.
+    RateCardVersionAlreadyPublished = 13,
 }
 
 
@@ -69,6 +75,13 @@ enum DataKey {
     /// before issue #1656 (a bare `u32` under `Agent`) stay readable with no
     /// migration.  Key absent => the authority never expires.
     AgentExpiry(Address),
+    /// Rate-card commitment hash (blake2b-256, hex) for a registered provider.
+    /// The empty string (`""`) represents no commitment.
+    RateCardHash(Address),
+    /// Rate-card version (u32) for a registered provider.  Unchanged since v1.
+    RateCardVersion(Address),
+    /// Ordered rate-card publication history for a provider.
+    ProviderRateCards(Address),
 }
 
 #[contract]
@@ -485,6 +498,66 @@ impl AgentRegistry {
     pub fn require_scopes(env: Env, agent: Address, scopes: ScopeSet) -> Result<(), Error> {
         Self::require_scope(env, agent, scopes)
     }
+
+    /// Publish a provider's immutable rate-card version commitment.
+    pub fn publish_rate_card(
+        env: Env,
+        provider: Address,
+        version: u64,
+        hash: Bytes,
+    ) -> Result<(), Error> {
+        Self::require_initialized(&env)?;
+        provider.require_auth();
+
+        if version == 0 {
+            return Err(Error::InvalidRateCardVersion);
+        }
+        if hash.is_empty() {
+            return Err(Error::InvalidRateCardHash);
+        }
+
+        let key = DataKey::ProviderRateCards(provider.clone());
+        let mut history: Vec<RateCardCommitment> = syncro_common::ttl::persistent_get(&env, &key)
+            .unwrap_or(Vec::new(&env));
+
+        for entry in history.iter() {
+            if entry.version == version {
+                return Err(Error::RateCardVersionAlreadyPublished);
+            }
+        }
+
+        history.push_back(RateCardCommitment {
+            provider: provider.clone(),
+            version,
+            hash: hash.clone(),
+            published_at: env.ledger().timestamp(),
+        });
+        syncro_common::ttl::persistent_set(&env, &key, &history);
+
+        env.events().publish(
+            (symbol_short!("rate_card"), symbol_short!("published")),
+            (provider, version, hash),
+        );
+        Ok(())
+    }
+
+    /// Return one published rate-card commitment by provider and version.
+    pub fn get_rate_card(env: Env, provider: Address, version: u64) -> Option<RateCardCommitment> {
+        let history: Vec<RateCardCommitment> = syncro_common::ttl::persistent_get(
+            &env,
+            &DataKey::ProviderRateCards(provider),
+        )?;
+        history.iter().find(|entry| entry.version == version)
+    }
+
+    /// Return every published rate-card version for a provider, in publication order.
+    pub fn get_rate_card_history(env: Env, provider: Address) -> Vec<RateCardCommitment> {
+        syncro_common::ttl::persistent_get(
+            &env,
+            &DataKey::ProviderRateCards(provider),
+        )
+        .unwrap_or(Vec::new(&env))
+    }
 }
 
 mod test;
@@ -492,3 +565,12 @@ mod test;
 mod negative;
 #[cfg(test)]
 mod scope_proptests;
+
+#[contracttype]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RateCardCommitment {
+    pub provider: Address,
+    pub version: u64,
+    pub hash: Bytes,
+    pub published_at: u64,
+}
