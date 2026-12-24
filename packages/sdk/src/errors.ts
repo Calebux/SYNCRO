@@ -10,7 +10,8 @@ export type SdkErrorCode =
   | "NETWORK_MISMATCH"
   | "CHANNEL_MISMATCH"
   | "PRICE_EXCEEDS_MAX"
-  | "BUDGET_EXCEEDED";
+  | "BUDGET_EXCEEDED"
+  | "BUDGET_ASSET_MISMATCH";
 
 /** Base class for all typed SDK errors. */
 export class SdkError extends Error {
@@ -130,5 +131,26 @@ export class BudgetExceededError extends SdkError {
     this.spent = spent;
     this.nextSpend = nextSpend;
     this.asset = asset;
+  }
+}
+
+/**
+ * A challenge or receipt named an asset the local `budget` does not cover.
+ * The SDK fails closed: spending in an asset it cannot meter is never allowed.
+ */
+export class BudgetAssetMismatchError extends SdkError {
+  readonly budgetAsset: string;
+  readonly actualAsset: string;
+  readonly stage: "challenge" | "receipt";
+
+  constructor(budgetAsset: string, actualAsset: string, stage: "challenge" | "receipt") {
+    super(
+      "BUDGET_ASSET_MISMATCH",
+      `${stage} asset ${actualAsset} does not match budget asset ${budgetAsset}`,
+    );
+    this.name = "BudgetAssetMismatchError";
+    this.budgetAsset = budgetAsset;
+    this.actualAsset = actualAsset;
+    this.stage = stage;
   }
 }
