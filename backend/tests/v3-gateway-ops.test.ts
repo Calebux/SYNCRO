@@ -398,7 +398,7 @@ describe('V3 Gateway & Ops Tests', () => {
       // other economics test injects a directory, so this is the only path that
       // exercises `defaultProviderDirectory()`.
       const providerKeypair = Keypair.random();
-      const provider = v3GatewayService.registerProvider({
+      const { provider } = v3GatewayService.registerProvider({
         identity: `provider-1977-${crypto.randomUUID()}`,
         payoutAddress: providerKeypair.publicKey(),
         upstreamBaseUrl: 'https://provider.example',

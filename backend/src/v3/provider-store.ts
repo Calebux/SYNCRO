@@ -8,12 +8,26 @@ import {
   ProviderRegistration,
   ProviderRevenue,
   ProviderRouteView,
+  ProviderSecretCredential,
   ProviderSettlement,
   RateCardVersion,
   RegisteredRoute,
   SettlementStatus,
 } from './types';
 import { assertPositiveSafeInteger, ROUTE_UNITS, validatePricingSchedule, type PricingTier, type RouteUnit } from './pricing';
+import { generateProviderKey, parseProviderKey, secretMatchesHash } from './provider-credentials';
+
+/** Default rotation grace window: a superseded key keeps working for 24h. */
+export const DEFAULT_SECRET_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Result of minting a provider key (#1974). The plaintext `secret` is present
+ * only here, to be returned to the provider exactly once; it is never stored.
+ */
+export interface IssuedProviderCredential {
+  provider: ProviderRegistration;
+  secret: string;
+}
 
 export interface RegisterProviderInput {
   identity: string;
@@ -191,23 +205,29 @@ export class InMemoryProviderStore {
   private readonly rateCards = new Map<string, RateCardVersion>();
   private readonly settlements = new Map<string, ProviderSettlement>();
   private readonly pendingPayoutChanges = new Map<string, PendingPayoutChange>();
+  /** Index from a key's public `keyId` to its provider, for O(1) auth lookup. */
+  private readonly credentialIndex = new Map<string, string>();
   private readonly auditSink?: ProviderRouteAuditSink;
+  private readonly clock: () => number;
 
-  constructor(auditSink?: ProviderRouteAuditSink) {
+  constructor(auditSink?: ProviderRouteAuditSink, clock: () => number = Date.now) {
     this.auditSink = auditSink;
+    this.clock = clock;
   }
 
   private emitRouteChange(event: ProviderRouteChangeEvent): void {
     this.auditSink?.(event);
   }
 
-  registerProvider(input: RegisterProviderInput): ProviderRegistration {
+  registerProvider(input: RegisterProviderInput): IssuedProviderCredential {
     const providerId = randomUUID();
-    const providerSecret = randomUUID();
     const createdAt = nowIso();
+    const minted = generateProviderKey();
     const record: ProviderRegistration = {
       providerId,
-      providerSecret,
+      secretCredentials: [
+        { keyId: minted.keyId, secretHash: minted.secretHash, createdAt, expiresAt: null },
+      ],
       identity: input.identity,
       payoutAddress: input.payoutAddress,
       upstreamBaseUrl: input.upstreamBaseUrl,
@@ -221,21 +241,83 @@ export class InMemoryProviderStore {
       updatedAt: createdAt,
     };
     this.providers.set(providerId, record);
-    return record;
+    this.credentialIndex.set(minted.keyId, providerId);
+    return { provider: record, secret: minted.key };
   }
 
   getProvider(providerId: string): ProviderRegistration | null {
     return this.providers.get(providerId) ?? null;
   }
 
-  /** Look up a provider by its secret key (for provider auth). */
-  getProviderBySecret(secret: string): ProviderRegistration | null {
-    for (const provider of this.providers.values()) {
-      if (provider.providerSecret === secret) {
-        return provider;
+  /**
+   * Look up a provider by a presented key (for provider auth). The key's public
+   * prefix selects a single credential via the index; the secret is then
+   * verified in constant time against the stored hash. Expired (rotated-out,
+   * past grace) credentials never authenticate.
+   */
+  getProviderBySecret(key: string): ProviderRegistration | null {
+    const parsed = parseProviderKey(key);
+    if (!parsed) return null;
+    const providerId = this.credentialIndex.get(parsed.keyId);
+    if (!providerId) return null;
+    const provider = this.providers.get(providerId);
+    if (!provider) return null;
+    const credential = provider.secretCredentials.find((c) => c.keyId === parsed.keyId);
+    if (!credential) return null;
+    if (this.isExpired(credential, this.clock())) return null;
+    if (!secretMatchesHash(parsed.secret, credential.secretHash)) return null;
+    return provider;
+  }
+
+  /**
+   * Rotate a provider's key (#1974). A fresh key is issued and becomes the
+   * active credential; the previously active key(s) keep working until
+   * `graceMs` has elapsed, so a provider can roll the new key out without an
+   * outage. The new plaintext key is returned exactly once.
+   */
+  rotateProviderSecret(
+    providerId: string,
+    graceMs: number = DEFAULT_SECRET_GRACE_MS,
+  ): IssuedProviderCredential {
+    const provider = this.getProvider(providerId);
+    if (!provider) {
+      throw new Error('provider not found');
+    }
+    const now = this.clock();
+    const grace = Math.max(0, graceMs);
+    const graceExpiry = new Date(now + grace).toISOString();
+    for (const credential of provider.secretCredentials) {
+      if (credential.expiresAt === null) {
+        credential.expiresAt = graceExpiry;
       }
     }
-    return null;
+    const minted = generateProviderKey();
+    provider.secretCredentials.push({
+      keyId: minted.keyId,
+      secretHash: minted.secretHash,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: null,
+    });
+    this.credentialIndex.set(minted.keyId, providerId);
+    this.pruneExpiredCredentials(provider, now);
+    provider.updatedAt = new Date(now).toISOString();
+    this.providers.set(providerId, provider);
+    return { provider, secret: minted.key };
+  }
+
+  private isExpired(credential: ProviderSecretCredential, now: number): boolean {
+    return credential.expiresAt !== null && Date.parse(credential.expiresAt) <= now;
+  }
+
+  /** Drop credentials whose grace window has fully elapsed, and their index entries. */
+  private pruneExpiredCredentials(provider: ProviderRegistration, now: number): void {
+    provider.secretCredentials = provider.secretCredentials.filter((credential) => {
+      if (this.isExpired(credential, now)) {
+        this.credentialIndex.delete(credential.keyId);
+        return false;
+      }
+      return true;
+    });
   }
 
   saveProvider(provider: ProviderRegistration): void {

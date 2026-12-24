@@ -456,12 +456,31 @@ router.post('/providers', async (req: Request, res: Response) => {
   } catch (error) {
     return res.status(400).json({ error: error instanceof Error ? error.message : 'invalid upstreamBaseUrl' });
   }
-  const provider = service.registerProvider(parsed.data);
+  const { provider, secret } = service.registerProvider(parsed.data);
   // The authentication secret is returned exactly once — here, at registration
-  // (#1973). Every other route returns `toProviderView(provider)`.
+  // (#1973, #1974). Only its hash is stored; every other route returns
+  // `toProviderView(provider)`, which carries no secret.
   return res.status(201).json({
-    data: { ...toProviderView(provider), providerSecret: provider.providerSecret },
+    data: { ...toProviderView(provider), providerSecret: secret },
   });
+});
+
+// ── Provider key rotation (owner only) ──────────────────────────────
+
+/**
+ * Rotate the provider's authentication key (#1974). Issues a new key and keeps
+ * the current one valid for a grace window so the provider can switch over
+ * without downtime. Like registration, the new secret is returned exactly once.
+ */
+router.post('/providers/:providerId/rotate-secret', requireProviderAuth, (req: Request, res: Response) => {
+  try {
+    const { provider, secret } = service.rotateProviderSecret(routeParam(req.params.providerId));
+    return res.status(201).json({
+      data: { ...toProviderView(provider), providerSecret: secret },
+    });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
 });
 
 // ── Provider read (owner only) ──────────────────────────────────────
