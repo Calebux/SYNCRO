@@ -46,7 +46,7 @@ describe('processPaidCall when the quantity extractor cannot read the upstream b
     );
 
     const kp = Keypair.random();
-    const provider = service.registerProvider({
+    const { provider } = service.registerProvider({
       identity: 'provider-extractor',
       payoutAddress: kp.publicKey(),
       upstreamBaseUrl: 'https://provider.example',
@@ -67,7 +67,7 @@ describe('processPaidCall when the quantity extractor cannot read the upstream b
       unit: 'token',
       priceStroops: PRICE,
       maxBillableUnits: MAX_UNITS,
-      quantityExtractor: '$.usage.tokens',
+      quantityExtractor: 'json:usage.tokens',
     });
 
     const call = () =>
