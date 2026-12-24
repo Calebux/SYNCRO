@@ -23,6 +23,7 @@ import { auditProviderPayoutAddressChanged, auditOperatorOverride } from '../ser
 import { v3NotificationDispatch } from '../services/v3-notification-dispatch';
 import {
   AgentRegistryGrant,
+  GrantNotFoundError,
   MeterDegradedError,
   MeterInsufficientFundsError,
   MeterRateLimitedError,
@@ -174,7 +175,7 @@ export class InMemoryAgentRegistryReader implements AgentRegistryReader {
   async getGrant(agentId: string): Promise<AgentRegistryGrant> {
     const grant = this.grants.get(agentId);
     if (!grant) {
-      throw new Error('grant not found');
+      throw new GrantNotFoundError(agentId);
     }
     return grant;
   }
