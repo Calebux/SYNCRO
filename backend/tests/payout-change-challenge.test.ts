@@ -11,7 +11,7 @@ describe('payout-change challenges', () => {
   function setup() {
     const store = new InMemoryProviderStore();
     const current = Keypair.random();
-    const provider = store.registerProvider({
+    const { provider } = store.registerProvider({
       identity: 'provider-payout',
       payoutAddress: current.publicKey(),
       upstreamBaseUrl: 'https://provider.example',
@@ -116,7 +116,7 @@ describe('payout-change challenges', () => {
   it("rejects another provider's challenge as unknown", () => {
     const { store, providerId } = setup();
     const next = Keypair.random();
-    const sameStoreOther = store.registerProvider({
+    const { provider: sameStoreOther } = store.registerProvider({
       identity: 'provider-other',
       payoutAddress: Keypair.random().publicKey(),
       upstreamBaseUrl: 'https://other.example',
