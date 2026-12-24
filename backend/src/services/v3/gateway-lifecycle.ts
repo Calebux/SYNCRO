@@ -141,6 +141,7 @@ export interface GatewayContext {
   routePlan?: RoutePlan;
   paymentProof?: PaymentProof;
   reservationId?: string;
+  principalReservationId?: string;
   receipt?: {
     receiptId: string;
     requestHash: string;
@@ -375,6 +376,24 @@ export function createGatewayLifecycle() {
         });
       }
 
+      try {
+ctx.principalReservationId = (await agentConsoleService.reservePrincipalAdmission(
+  ctx.identity!.agentId,
+  ctx.routePlan!.priceUpperBound,
+)) ?? undefined;} catch (error) {
+        await meterUsageLedgerService.release(
+          ledgerReservation.reservationId,
+          'Principal daily cap admission failed',
+        );
+        if (error instanceof AgentConsoleError) {
+          return res.status(error.status).json({
+            error: error.code,
+            message: error.message,
+          });
+        }
+        throw error;
+      }
+
       const reservationId = reservationTracker.reserve(
         ctx.identity!.agentId,
         ctx.routePlan!.path,
@@ -391,6 +410,14 @@ export function createGatewayLifecycle() {
           const resRecord = reservationTracker.get(ctx.reservationId);
           if (resRecord && resRecord.status === 'reserved') {
             reservationTracker.release(ctx.reservationId, 'Client disconnected prematurely');
+            if (ctx.principalReservationId) {
+              void agentConsoleService
+  .releasePrincipalAdmission(ctx.principalReservationId)
+  .catch((error) => {
+    logger.error('[Gateway] Failed to release principal reservation after disconnect', error);
+  });
+              ctx.principalReservationId = undefined;
+            }
             // Persist the release too, otherwise this is indistinguishable from
             // a crash once the TTL elapses.
             meterUsageLedgerService
@@ -434,6 +461,10 @@ export function createGatewayLifecycle() {
           const verifiedHash = (ctx as any).verifiedRequestHash;
           if (verifiedHash && postVerificationHash !== verifiedHash) {
             reservationTracker.release(reservationId, 'Proxy integrity check failed: Request altered after proof verification');
+            if (ctx.principalReservationId) {
+              await agentConsoleService.releasePrincipalAdmission(ctx.principalReservationId);
+              ctx.principalReservationId = undefined;
+            }
             await meterUsageLedgerService.release(
               reservationId,
               'Proxy integrity check failed: Request altered after proof verification',
@@ -502,7 +533,12 @@ export function createGatewayLifecycle() {
           // Commit actual usage
           reservationTracker.commit(reservationId, actualUsage, actualUnits, fallbackUsed);
           spendCapService.consumeLocal(ctx.identity!.agentId, actualUsage);
-          agentConsoleService.recordPresentedSpend(ctx.identity!.agentId, actualUsage);
+          await agentConsoleService.recordPresentedSpend(
+            ctx.identity!.agentId,
+            actualUsage,
+            ctx.principalReservationId,
+          );
+          ctx.principalReservationId = undefined;
 
           // Record the usage durably. If the meter is degraded or this write
           // fails, the usage is queued in degraded_usage_log and replayed by
@@ -545,6 +581,10 @@ export function createGatewayLifecycle() {
           // Guarantee reservation is released on ANY error/exception path!
           const releaseReason = `Upstream call failed: ${err.message}`;
           reservationTracker.release(reservationId, releaseReason);
+          if (ctx.principalReservationId) {
+            await agentConsoleService.releasePrincipalAdmission(ctx.principalReservationId);
+            ctx.principalReservationId = undefined;
+          }
           await meterUsageLedgerService.release(reservationId, releaseReason);
           return res.status(502).json({
             error: `Upstream gateway error: ${err.message}`,

@@ -1,10 +1,15 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { Keypair } from '@stellar/stellar-sdk';
+import {
+  PrincipalCapRepositoryError,
+  SupabasePrincipalCapRepository,
+} from './principal-cap-repository';
 import { spendCapService } from '../services/v3/spend-cap-service';
 import {
   PRINCIPAL_DAILY_CAP_EXCEEDED,
   PrincipalAggregateCap,
   PrincipalCapError,
+  PrincipalCapPersistedState,
 } from './principal-cap';
 
 export type SpendPeriod = 'day' | 'week' | 'month';
@@ -61,6 +66,7 @@ export interface AgentConsolePersistedState {
   agents: AgentRecord[];
   challenges: ChallengeRecord[];
   usedReauthJtis: string[];
+  principalCaps?: PrincipalCapPersistedState;
 }
 
 /** Database adapter. Chain writes always happen before store writes. */
@@ -259,7 +265,12 @@ export class AgentConsoleService {
   private readonly store: AgentConsoleStore;
   private readonly chainRegistry: AgentChainRegistry;
   private readonly principalCaps: PrincipalAggregateCap;
-
+private readonly principalCapRepository?: SupabasePrincipalCapRepository;
+deps?: {
+  store?: AgentConsoleStore;
+  chainRegistry?: AgentChainRegistry;
+  principalCapRepository?: SupabasePrincipalCapRepository;
+) },
   constructor(
     private readonly now: () => number = () => Date.now(),
     deps?: { store?: AgentConsoleStore; chainRegistry?: AgentChainRegistry },
@@ -275,6 +286,7 @@ export class AgentConsoleService {
         },
       } satisfies AgentChainRegistry);
     this.principalCaps = new PrincipalAggregateCap(this.now);
+this.principalCapRepository = deps?.principalCapRepository;
     this.restore();
   }
 
@@ -300,6 +312,7 @@ export class AgentConsoleService {
     for (const agent of saved.agents) this.agents.set(agent.agentId, agent);
     for (const challenge of saved.challenges) this.challenges.set(challenge.id, challenge);
     for (const jti of saved.usedReauthJtis) this.usedReauth.add(jti);
+    this.principalCaps.restoreState(saved.principalCaps);
   }
 
   private persist(): void {
@@ -307,6 +320,7 @@ export class AgentConsoleService {
       agents: [...this.agents.values()],
       challenges: [...this.challenges.values()],
       usedReauthJtis: [...this.usedReauth],
+      principalCaps: this.principalCaps.exportState(),
     });
   }
 
@@ -526,13 +540,44 @@ export class AgentConsoleService {
    * (#1701). Enforced at admission via `checkPrincipalAdmission`; the
    * remaining budget is shown in the console on every agent view.
    */
-  setPrincipalDailyLimit(principalPublicKey: string, amountUsdc: number): PrincipalBudgetView {
-    this.principalCaps.setDailyLimit(principalPublicKey, amountUsdc);
-    return this.principalBudget(principalPublicKey)!;
-  }
+  async setPrincipalDailyLimit(
+    principalPublicKey: string,
+    amountUsdc: number,
+  ): Promise<PrincipalBudgetView> {
+    if (this.principalCapRepository) {
+      await this.principalCapRepository.setDailyLimit(principalPublicKey, amountUsdc);
+      return (await this.getPrincipalBudget(principalPublicKey))!;
+    }
 
-  clearPrincipalDailyLimit(principalPublicKey: string): void {
+    this.principalCaps.setDailyLimit(principalPublicKey, amountUsdc);
+    this.persist();
+    return (await this.principalBudget(principalPublicKey))!;
+  }
+  async getPrincipalBudget(
+    principalPublicKey: string,
+  ): Promise<PrincipalBudgetView | null> {
+    if (!this.principalCapRepository) {
+      return this.principalBudget(principalPublicKey);
+    }
+
+    const budget = await this.principalCapRepository.getBudget(principalPublicKey);
+    if (!budget) return null;
+
+    return {
+      limitUsdc: budget.limitUsdc,
+      spentUsdc: budget.spentUsdc,
+      remainingUsdc: budget.remainingUsdc,
+      remainingPlain: `${budget.remainingUsdc.toFixed(7)} left today (principal)`,
+    };
+  }
+    async clearPrincipalDailyLimit(principalPublicKey: string): Promise<void> {
+    if (this.principalCapRepository) {
+      await this.principalCapRepository.clearDailyLimit(principalPublicKey);
+      return;
+    }
+
     this.principalCaps.clearDailyLimit(principalPublicKey);
+    this.persist();
   }
 
   principalBudget(principalPublicKey: string): PrincipalBudgetView | null {
@@ -544,7 +589,7 @@ export class AgentConsoleService {
       limitUsdc: limit,
       spentUsdc: spent,
       remainingUsdc: remaining,
-      remainingPlain: `${formatUsdcFromCents(Math.round(remaining * 100))} left today (principal)`,
+      remainingPlain: `${remaining.toFixed(7)} left today (principal)`,
     };
   }
 
@@ -565,20 +610,109 @@ export class AgentConsoleService {
       throw new AgentConsoleError(
         402,
         PRINCIPAL_DAILY_CAP_EXCEEDED,
-        `This principal already spent its daily total. ${formatUsdcFromCents(Math.round(remaining * 100))} left today.`,
+        `This principal already spent its daily total. ${remaining.toFixed(7)} left today.`,
       );
     }
   }
 
-  recordPresentedSpend(presentedId: string, amount: number): void {
+    async reservePrincipalAdmission(
+    presentedId: string,
+    amountUsdc: number,
+  ): Promise<string | null> {
     const agent = this.findByPresentedId(presentedId);
-    if (!agent || agent.status !== 'active' || agent.amountCents === null || !agent.period) return;
-    if (!Number.isFinite(amount) || amount <= 0) return;
-    this.rollSpendWindow(agent);
-    agent.spentCents += Math.round(amount * 100);
-    this.principalCaps.recordSpend(agent.principalPublicKey, amount);
+    if (!agent || agent.status !== 'active') return null;
+
+    if (this.principalCapRepository) {
+      try {
+        return await this.principalCapRepository.reserve(
+          agent.principalPublicKey,
+          amountUsdc,
+        );
+      } catch (error) {
+        if (
+          error instanceof PrincipalCapRepositoryError &&
+          error.code === PRINCIPAL_DAILY_CAP_EXCEEDED
+        ) {
+          const budget = await this.principalCapRepository.getBudget(
+            agent.principalPublicKey,
+          );
+          const remaining = budget?.remainingUsdc ?? 0;
+
+          throw new AgentConsoleError(
+            402,
+            PRINCIPAL_DAILY_CAP_EXCEEDED,
+            `This principal already spent its daily total. ${remaining.toFixed(7)} USDC left today.`,
+          );
+        }
+        throw error;
+      }
+    }
+
+    try {
+      const reservationId = this.principalCaps.reserve(
+        agent.principalPublicKey,
+        amountUsdc,
+      );
+      this.persist();
+      return reservationId;
+    } catch (error) {
+      if (!(error instanceof PrincipalCapError)) throw error;
+      const remaining =
+        this.principalCaps.remainingUsdc(agent.principalPublicKey) ?? 0;
+
+      throw new AgentConsoleError(
+        402,
+        PRINCIPAL_DAILY_CAP_EXCEEDED,
+        `This principal already spent its daily total. ${remaining.toFixed(7)} USDC left today.`,
+      );
+    }
   }
 
+    async releasePrincipalAdmission(reservationId: string): Promise<void> {
+    if (this.principalCapRepository) {
+      await this.principalCapRepository.release(reservationId);
+      return;
+    }
+
+    this.principalCaps.release(reservationId);
+    this.persist();
+  }
+
+    async recordPresentedSpend(
+    presentedId: string,
+    amount: number,
+    reservationId?: string,
+  ): Promise<void> {
+    const validAmount = Number.isFinite(amount) && amount >= 0;
+
+    if (reservationId) {
+      if (this.principalCapRepository) {
+        if (validAmount) {
+          await this.principalCapRepository.commit(reservationId, amount);
+        } else {
+          await this.principalCapRepository.release(reservationId);
+        }
+      } else {
+        if (validAmount) this.principalCaps.commit(reservationId, amount);
+        else this.principalCaps.release(reservationId);
+      }
+    }
+
+    const agent = this.findByPresentedId(presentedId);
+
+    if (agent && agent.status === 'active' && validAmount && amount > 0) {
+      if (agent.amountCents !== null && agent.period) {
+        this.rollSpendWindow(agent);
+        agent.spentCents += Math.round(amount * 100);
+      }
+
+      if (!reservationId && !this.principalCapRepository) {
+        this.principalCaps.recordSpend(agent.principalPublicKey, amount);
+      }
+    }
+
+    this.persist();
+  }
   private toView(agent: AgentRecord, inFlightCalls: number): AgentView {
     this.rollSpendWindow(agent);
     return {
@@ -806,4 +940,9 @@ function normalizeLabel(label: string | null | undefined): string | null {
   return trimmed;
 }
 
-export const agentConsoleService = new AgentConsoleService();
+export const agentConsoleService = new AgentConsoleService(
+  () => Date.now(),
+  {
+    principalCapRepository: new SupabasePrincipalCapRepository(),
+  },
+);
