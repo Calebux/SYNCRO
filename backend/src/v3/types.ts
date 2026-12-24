@@ -1,8 +1,26 @@
 import type { DegradedPolicy } from '../../../packages/metering/src/degraded-admission';
 import type { RateLimitPolicy } from '../../../packages/metering/src/rate-limit';
-import type { RouteUnit } from './pricing';
+import type { PricingTier, RouteUnit } from './pricing';
 
 export type ProviderMode = 'staging' | 'production';
+
+/**
+ * A stored provider authentication credential (#1974).
+ *
+ * Never holds the plaintext key. `keyId` is the public, indexable prefix of the
+ * key; `secretHash` is the SHA-256 of its secret portion. A provider keeps more
+ * than one of these only while a rotation grace window is open: the superseded
+ * credential stays valid until `expiresAt`, then stops authenticating.
+ */
+export interface ProviderSecretCredential {
+  /** Public lookup id embedded in the key as its prefix. Not a secret. */
+  keyId: string;
+  /** SHA-256 hex digest of the key's secret portion. Never the plaintext. */
+  secretHash: string;
+  createdAt: string;
+  /** When this credential stops authenticating. `null` = current, active key. */
+  expiresAt: string | null;
+}
 
 /**
  * What a provider does while the meter's counter store is unavailable
@@ -27,10 +45,49 @@ export interface ProviderRegistration {
    * overridden — nothing is exempt silently.
    */
   rateLimit: RateLimitPolicy;
-  /** Secret key used for provider authentication (bound to this provider). */
-  providerSecret: string;
+  /**
+   * Authentication credentials for this provider (#1974). Only hashed secrets
+   * are kept — never a plaintext key. Normally one active credential; a second
+   * appears transiently during a rotation grace window.
+   */
+  secretCredentials: ProviderSecretCredential[];
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * The only provider shape that may leave the API: a `ProviderRegistration`
+ * without its authentication credentials (#1973, #1974). There is no secret or
+ * secret hash on this type, so a route can never leak one by accident.
+ */
+export type ProviderView = Omit<ProviderRegistration, 'secretCredentials'>;
+
+/**
+ * Strip the provider authentication secret before a provider object is
+ * serialized into a response (#1973).
+ *
+ * The secret is returned exactly once — at registration (or rotation) — and
+ * never by any read or update route, where it would otherwise reach browser
+ * devtools, logs, support screenshots and response-logging proxies.
+ *
+ * The allowlist is explicit so a new sensitive field on `ProviderRegistration`
+ * is never exposed implicitly; adding a field is a deliberate, reviewed change.
+ */
+export function toProviderView(provider: ProviderRegistration): ProviderView {
+  return {
+    providerId: provider.providerId,
+    identity: provider.identity,
+    payoutAddress: provider.payoutAddress,
+    upstreamBaseUrl: provider.upstreamBaseUrl,
+    agreementTerms: provider.agreementTerms,
+    mode: provider.mode,
+    payoutVerified: provider.payoutVerified,
+    payoutChallenge: provider.payoutChallenge,
+    degradedMode: provider.degradedMode,
+    rateLimit: provider.rateLimit,
+    createdAt: provider.createdAt,
+    updatedAt: provider.updatedAt,
+  };
 }
 
 export interface RegisteredRoute {
@@ -39,8 +96,12 @@ export interface RegisteredRoute {
   pathPattern: string;
   method: string;
   unit: RouteUnit;
-  /** Integer stroops per billable unit. */
+  /** Integer stroops per billable unit (fallback when tiers are absent). */
   priceStroops: number;
+  /** Free units included on each call. */
+  freeUnits?: number;
+  /** Marginal price tiers after free units. */
+  tiers?: PricingTier[];
   /** Hard admission maximum used to reserve before an upstream call. */
   maxBillableUnits: number;
   quantityExtractor: string;
@@ -61,8 +122,10 @@ export interface RateCardVersion {
   routeId: string;
   sequence: number;
   label: string;
-  /** Integer stroops per billable unit. */
+  /** Integer stroops per billable unit (fallback when tiers are absent). */
   priceStroops: number;
+  freeUnits?: number;
+  tiers?: PricingTier[];
   unit: RouteUnit;
   maxBillableUnits: number;
   quantityExtractor: string;
@@ -96,6 +159,8 @@ export interface ProviderSettlement {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
+  /** Agent that made the paid call; optional for settlements recorded before attribution was added. */
+  agentId?: string;
 }
 
 /** Three buckets, kept separate. There is no combined total. */
@@ -121,7 +186,21 @@ export type ScopeRejectionCode =
   | 'missing_scope'
   | 'grant_expired'
   | 'grant_revoked'
+  | 'grant_not_found'
   | 'registry_unavailable';
+
+/**
+ * The agent registry answered, and the agent has no grant: never registered,
+ * or revoked (revocation removes the on-chain entry). This is an auth
+ * failure, not a registry outage, so the enforcer maps it to
+ * `grant_not_found` rather than `registry_unavailable`.
+ */
+export class GrantNotFoundError extends Error {
+  constructor(readonly agentId: string) {
+    super('grant not found');
+    this.name = 'GrantNotFoundError';
+  }
+}
 
 export class ScopeRejectionError extends Error {
   readonly code: ScopeRejectionCode;
@@ -241,6 +320,18 @@ export class PaidCallRequestError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PaidCallRequestError';
+  }
+}
+
+/**
+ * The named provider does not exist. Extends `PaidCallRequestError` so the
+ * paid-call path still classifies it as `GATEWAY_BAD_REQUEST`, while provider
+ * routes can map it to a stable 404 `PROVIDER_NOT_FOUND`.
+ */
+export class ProviderNotFoundError extends PaidCallRequestError {
+  constructor() {
+    super('provider not found');
+    this.name = 'ProviderNotFoundError';
   }
 }
 

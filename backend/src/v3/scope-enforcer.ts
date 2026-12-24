@@ -1,4 +1,10 @@
-import { AgentRegistryGrant, ScopeCheckRequest, ScopeRejectionError } from './types';
+
+import {
+  AgentRegistryGrant,
+  GrantNotFoundError,
+  ScopeCheckRequest,
+  ScopeRejectionError,
+} from './types';
 
 export interface AgentRegistryReader {
   getGrant(agentId: string): Promise<AgentRegistryGrant>;
@@ -12,25 +18,39 @@ export class ScopeEnforcer {
     const reader = this.reader as AgentRegistryReader & {
       invalidate?: (id: string) => void;
     };
+
     reader.invalidate?.(agentId);
   }
 
   async assertAllowed(request: ScopeCheckRequest): Promise<void> {
-    let grant: AgentRegistryGrant;
-
     try {
-      grant = await this.reader.getGrant(request.agentId);
-    } catch {
+      const grant = await this.reader.getGrant(request.agentId);
+      this.validateGrant(grant, request.routeScope);
+    } catch (error) {
+      if (error instanceof ScopeRejectionError) {
+        throw error;
+      }
+
+      if (error instanceof GrantNotFoundError) {
+        this.invalidate(request.agentId);
+
+        throw new ScopeRejectionError(
+          'grant_not_found',
+          'agent has no registry grant',
+        );
+      }
+
       throw new ScopeRejectionError(
         'registry_unavailable',
         'agent registry unavailable; refusing paid request',
       );
     }
-
-    this.validateGrant(grant, request.routeScope);
   }
 
-  private validateGrant(grant: AgentRegistryGrant, routeScope: string): void {
+  private validateGrant(
+    grant: AgentRegistryGrant,
+    routeScope: string,
+  ): void {
     const now = Date.now();
 
     if (grant.revokedAt && Date.parse(grant.revokedAt) <= now) {
@@ -49,4 +69,3 @@ export class ScopeEnforcer {
     }
   }
 }
-

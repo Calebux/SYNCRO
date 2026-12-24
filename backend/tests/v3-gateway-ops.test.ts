@@ -2,6 +2,7 @@ import request from 'supertest';
 import express from 'express';
 import { Keypair } from '@stellar/stellar-sdk';
 import { createV3GatewayRouter, ProviderDirectory } from '../src/routes/v3/gateway';
+import { v3GatewayService } from '../src/routes/v3-gateway';
 import {
   generatePaymentChallenge,
   parsePaymentProof,
@@ -385,6 +386,67 @@ describe('V3 Gateway & Ops Tests', () => {
         .get('/api/v3/gateway/economics/provider_test?targetPrice=-3')
         .set(signProviderChallenge('provider_test'));
       expect(res.status).toBe(400);
+    });
+  });
+
+  // ── Issue #1977: the default provider directory must resolve, and a failing
+  // authorizer must fail fast instead of hanging ────────────────────────────
+  describe('Issue #1977: economics authorizer default directory and error handling', () => {
+    it('authorizes a signed provider request through the default directory', async () => {
+      // Register in the real in-process registry so the router's DEFAULT
+      // ProviderDirectory (lazy `require('../v3-gateway')`) can find it. Every
+      // other economics test injects a directory, so this is the only path that
+      // exercises `defaultProviderDirectory()`.
+      const providerKeypair = Keypair.random();
+      const { provider } = v3GatewayService.registerProvider({
+        identity: `provider-1977-${crypto.randomUUID()}`,
+        payoutAddress: providerKeypair.publicKey(),
+        upstreamBaseUrl: 'https://provider.example',
+        agreementTerms: 'tos:v1',
+        mode: 'staging',
+      });
+
+      // No injected deps: this router builds its own default directory.
+      const defaultApp = express();
+      defaultApp.use(express.json());
+      defaultApp.use('/api/v3/gateway', createV3GatewayRouter());
+
+      const challenge = `syncro-provider-economics:${provider.providerId}:default-dir-nonce`;
+      const signature = Buffer.from(providerKeypair.sign(Buffer.from(challenge))).toString('base64');
+
+      const res = await request(defaultApp)
+        .get(`/api/v3/gateway/economics/${provider.providerId}?targetPrice=5`)
+        .set('x-syncro-provider-challenge', challenge)
+        .set('x-syncro-provider-signature', signature);
+
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.recommendation).toBeDefined();
+    });
+
+    it('returns an error response when the authorizer throws instead of hanging', async () => {
+      // A directory that blows up where the old code threw out of the async
+      // middleware (unhandled rejection + a hung request). It must instead be
+      // forwarded to the error handler.
+      const throwingDirectory: ProviderDirectory = {
+        payoutAddressOf() {
+          throw new Error('registry unavailable');
+        },
+      };
+
+      const throwingApp = express();
+      throwingApp.use(express.json());
+      throwingApp.use('/api/v3/gateway', createV3GatewayRouter(undefined, { providers: throwingDirectory }));
+
+      const challenge = 'syncro-provider-economics:provider_1977:nonce';
+      const signature = Buffer.from('not-a-signature').toString('base64');
+
+      const res = await request(throwingApp)
+        .get('/api/v3/gateway/economics/provider_1977?targetPrice=5')
+        .set('x-syncro-provider-challenge', challenge)
+        .set('x-syncro-provider-signature', signature);
+
+      expect(res.status).toBeGreaterThanOrEqual(400);
     });
   });
 
