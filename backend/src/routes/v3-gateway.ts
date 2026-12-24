@@ -212,6 +212,14 @@ const payoutAddressSchema = z.object({
   challengeId: z.string().uuid().optional(),
 });
 
+const payoutChangeChallengeSchema = z.object({
+  newAddress: z.string().min(1),
+});
+
+const payoutChangeVerifySchema = z.object({
+  signature: z.string().min(1),
+});
+
 const payoutChangeSchema = z.object({
   newAddress: z.string().min(1),
   challengeId: z.string().uuid(),
@@ -519,6 +527,41 @@ router.patch('/providers/:providerId/payout-address', requireProviderAuth, async
 });
 
 // ── Payout change flow (owner only) ─────────────────────────────────
+
+/**
+ * Step 1: issue a one-time challenge bound to this provider and the new
+ * address. Step 2: the new address signs it. Only then is the returned
+ * challengeId accepted by POST /payout-change, and only once.
+ */
+router.post('/providers/:providerId/payout-change-challenge', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeChallengeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    const challenge = service.createPayoutChangeChallenge(routeParam(req.params.providerId), parsed.data.newAddress);
+    return res.status(201).json({ data: challenge });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
+
+router.post('/providers/:providerId/payout-change-challenge/:challengeId/verify', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeVerifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    service.verifyPayoutChangeChallenge(
+      routeParam(req.params.providerId),
+      routeParam(req.params.challengeId),
+      parsed.data.signature,
+    );
+    return res.json({ data: { challengeId: routeParam(req.params.challengeId), verified: true } });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
 
 router.post('/providers/:providerId/payout-change', requireProviderAuth, async (req: Request, res: Response) => {
   const parsed = payoutChangeSchema.safeParse(req.body);

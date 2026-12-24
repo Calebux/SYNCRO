@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Keypair } from '@stellar/stellar-sdk';
 import { DEFAULT_DEGRADED_POLICY } from '../../../packages/metering/src/degraded-admission';
 import { normalizeRateLimitPolicy, type RateLimitPolicy } from '../../../packages/metering/src/rate-limit';
 import {
@@ -199,6 +200,26 @@ export interface ProviderRouteChangeEvent {
  */
 export type ProviderRouteAuditSink = (event: ProviderRouteChangeEvent) => void;
 
+/** How long a payout-change challenge stays valid after it is issued. */
+export const PAYOUT_CHANGE_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * A one-time challenge that proves control of a *new* payout address. It is
+ * bound to one provider and one address, must be signed by that address, and
+ * can be spent on exactly one payout change.
+ */
+export interface PayoutChangeChallenge {
+  challengeId: string;
+  providerId: string;
+  newAddress: string;
+  /** The exact text the new address must sign. */
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
+  verifiedAt: string | null;
+  usedAt: string | null;
+}
+
 export class InMemoryProviderStore {
   private readonly providers = new Map<string, ProviderRegistration>();
   private readonly routes = new Map<string, RegisteredRoute>();
@@ -207,6 +228,7 @@ export class InMemoryProviderStore {
   private readonly pendingPayoutChanges = new Map<string, PendingPayoutChange>();
   /** Index from a key's public `keyId` to its provider, for O(1) auth lookup. */
   private readonly credentialIndex = new Map<string, string>();
+  private readonly payoutChangeChallenges = new Map<string, PayoutChangeChallenge>();
   private readonly auditSink?: ProviderRouteAuditSink;
   private readonly clock: () => number;
 
@@ -345,6 +367,75 @@ export class InMemoryProviderStore {
   }
 
   /**
+   * Issue a one-time challenge for moving this provider's payouts to
+   * `newAddress`. The caller must sign `challenge` with the new address's key
+   * and pass the signature to `verifyPayoutChangeChallenge` before the
+   * returned `challengeId` is accepted by `createPendingPayoutChange`.
+   */
+  issuePayoutChangeChallenge(
+    providerId: string,
+    newAddress: string,
+    ttlMs: number = PAYOUT_CHANGE_CHALLENGE_TTL_MS,
+  ): Pick<PayoutChangeChallenge, 'challengeId' | 'challenge' | 'expiresAt'> {
+    if (!this.getProvider(providerId)) {
+      throw new Error('provider not found');
+    }
+    const address = newAddress.trim();
+    try {
+      Keypair.fromPublicKey(address);
+    } catch {
+      throw new Error('new payout address is not a valid Stellar public key');
+    }
+    const challengeId = randomUUID();
+    const issuedAt = nowIso();
+    const record: PayoutChangeChallenge = {
+      challengeId,
+      providerId,
+      newAddress: address,
+      challenge: `syncro-payout-change:${providerId}:${address}:${challengeId}`,
+      issuedAt,
+      expiresAt: new Date(Date.parse(issuedAt) + ttlMs).toISOString(),
+      verifiedAt: null,
+      usedAt: null,
+    };
+    this.payoutChangeChallenges.set(challengeId, record);
+    return { challengeId, challenge: record.challenge, expiresAt: record.expiresAt };
+  }
+
+  /**
+   * Check that the new address signed the challenge, and mark it verified.
+   * The signature is base64 over the exact `challenge` text.
+   */
+  verifyPayoutChangeChallenge(providerId: string, challengeId: string, signatureBase64: string): void {
+    const record = this.usablePayoutChangeChallenge(providerId, challengeId);
+    const verified = Keypair.fromPublicKey(record.newAddress).verify(
+      Buffer.from(record.challenge),
+      Buffer.from(signatureBase64, 'base64'),
+    );
+    if (!verified) {
+      throw new Error('invalid payout change signature');
+    }
+    record.verifiedAt = nowIso();
+  }
+
+  /** The challenge, if it exists for this provider, is unexpired and unused. */
+  private usablePayoutChangeChallenge(providerId: string, challengeId: string): PayoutChangeChallenge {
+    const record = this.payoutChangeChallenges.get(challengeId);
+    // A challenge issued to another provider is reported as unknown so its
+    // existence does not leak across providers.
+    if (!record || record.providerId !== providerId) {
+      throw new Error('payout change challenge not found');
+    }
+    if (record.usedAt) {
+      throw new Error('payout change challenge has already been used');
+    }
+    if (Date.parse(record.expiresAt) <= Date.now()) {
+      throw new Error('payout change challenge has expired');
+    }
+    return record;
+  }
+
+  /**
    * Create a pending payout address change. Requires a verified
    * challenge id so that a compromised session alone cannot
    * redirect payouts. The change only takes effect after the
@@ -366,6 +457,13 @@ export class InMemoryProviderStore {
     if (provider.payoutAddress === newAddress) {
       throw new Error('new payout address must differ from the current address');
     }
+    const challenge = this.usablePayoutChangeChallenge(input.providerId, input.challengeId);
+    if (challenge.newAddress !== newAddress) {
+      throw new Error('payout change challenge was issued for a different address');
+    }
+    if (!challenge.verifiedAt) {
+      throw new Error('payout change challenge has not been signed by the new address');
+    }
     // Check for an existing pending change that hasn't been applied or cancelled yet
     const existingPending = [...this.pendingPayoutChanges.values()].find(
       (change) => change.providerId === input.providerId && change.status === 'pending',
@@ -373,6 +471,10 @@ export class InMemoryProviderStore {
     if (existingPending) {
       throw new Error('a pending payout change already exists; cancel it first or wait for the cooling-off window');
     }
+
+    // Spend the challenge only once every check has passed, so a rejected
+    // request does not burn it.
+    challenge.usedAt = nowIso();
 
     const changeId = randomUUID();
     const now = new Date().toISOString();
