@@ -641,8 +641,21 @@ export class V3GatewayService {
     // -----------------------------------------------------------------------
     // 2. Commit — settle against measured whole units; releases unused headroom.
     // -----------------------------------------------------------------------
-    const measuredQuantity = extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body);
-    const actualUnits = roundBillableUnits(measuredQuantity);
+    let actualUnits: number;
+    try {
+      actualUnits = roundBillableUnits(
+        extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body),
+      );
+    } catch {
+      // The upstream answered with a body the route's extractor cannot read
+      // (an error body, a schema change, a non-object). We cannot measure
+      // the call, so we bill nothing: return the full hold and the degraded
+      // headroom, exactly as for an upstream failure. Without this the hold
+      // leaks and the agent's cap shrinks on every such call.
+      if (reservation) this.meter.release(reservation.id);
+      this.degraded?.rollback(admission?.holdId ?? null);
+      throw new UpstreamUnavailableError();
+    }
     if (actualUnits > upperBoundUnits) {
       if (reservation) this.meter.commit(reservation.id, upperBoundStroops);
       throw new PaidCallRequestError('measured usage exceeded the route admission maximum');
