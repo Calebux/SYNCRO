@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import logger from './logger';
 import { loadManifestIntoEnv } from '../utils/manifest';
+import { MIN_PAYOUT_COOLING_OFF_MS } from '../constants/payout';
 
 // Best-effort manifest load before any validation/parsing.
 try {
@@ -40,6 +41,9 @@ export const envSchema = z.object({
   SOROBAN_CONTRACT_ADDRESS: z.string().min(1, { message: 'Missing SOROBAN_CONTRACT_ADDRESS' }),
   SOROBAN_RPC_URL: z.string().url().optional(),
   STELLAR_SECRET_KEY: z.string().optional(),
+  STELLAR_SPONSOR_SECRET_KEY: z.string().optional(),
+  STELLAR_USDC_ISSUER: z.string().optional(),
+  SPONSORED_AGENT_ACCOUNTS_ENABLED: z.enum(['true', 'false']).default('false'),
   STELLAR_NETWORK_PASSPHRASE: z.string().optional(),
   STELLAR_NETWORK: z.enum(['testnet', 'mainnet', 'futurenet']).default('testnet'),
   ENABLE_BLOCKCHAIN: z.string().default('true'),
@@ -56,12 +60,15 @@ export const envSchema = z.object({
   STEALTH_PAYMENTS_ENABLED: z.string().optional(),
   STEALTH_SCAN_BATCH_SIZE: z.string().default('50'),
   PAYMENT_CHANNELS_ENABLED: z.string().optional(),
+  SPEND_FORECAST_ALERT_WINDOW_HOURS: z.string().default('24'),
   FX_ORACLE_ENABLED: z.string().optional(),
   SETTLEMENT_MIN_BATCH: z.string().default('3'),
   SETTLEMENT_MAX_BATCH: z.string().default('20'),
   SETTLEMENT_MAX_WAIT_MS: z.string().default('300000'),
   SETTLEMENT_MAX_QUEUE_DEPTH: z.string().default('500'),
   SETTLEMENT_MAX_IN_FLIGHT: z.string().default('2'),
+  PROVIDER_USAGE_WEBHOOK_URL: z.string().url().optional(),
+  PROVIDER_USAGE_WEBHOOK_SECRET: z.string().min(1).optional(),
   // Settlement signer balance monitoring
   SETTLEMENT_SIGNER_SECRET_KEY: z.string().optional(),
   SETTLEMENT_SIGNER_BALANCE_WARNING_THRESHOLD: z.string().default('100'),
@@ -103,6 +110,9 @@ export const envSchema = z.object({
   STEALTH_SCANNER_ENABLED: z.string().default('false'),
   CSP_INTERNAL_TOKEN: z.string().optional(),
   RENEWAL_LOCK_TTL_MS: z.string().default('300000'),
+  // Provider payout address change cooling-off window (issue #1971). Server-side
+  // only: callers never choose it. Floored at boot to MIN_PAYOUT_COOLING_OFF_MS.
+  PAYOUT_CHANGE_COOLING_OFF_MS: z.string().default('86400000'),
 
   // Payment channels & secrets
   CHANNEL_SIGNING_SECRET: z.string().default('dev-channel-secret'),
@@ -277,6 +287,18 @@ export function validateEnv(): Readonly<BackendEnv> {
 
   const data = result.data;
 
+  // ── Boot-time minimums ─────────────────────────────────────────────────
+  // The payout cooling-off window is a safety delay (#1610) that callers can
+  // never shorten (#1971); refuse to boot on a value below the floor.
+  const payoutCoolingOffMs = Number(data.PAYOUT_CHANGE_COOLING_OFF_MS);
+  if (!Number.isFinite(payoutCoolingOffMs) || payoutCoolingOffMs < MIN_PAYOUT_COOLING_OFF_MS) {
+    logger.error(
+      `\n❌ PAYOUT_CHANGE_COOLING_OFF_MS must be a number >= ${MIN_PAYOUT_COOLING_OFF_MS} ms ` +
+        `(got "${data.PAYOUT_CHANGE_COOLING_OFF_MS}"). Refusing to start.\n`,
+    );
+    process.exit(1);
+  }
+
   // ── Production safety checks ───────────────────────────────────────────
   if (data.NODE_ENV === 'production') {
     const prodErrors: string[] = [];
@@ -296,6 +318,13 @@ export function validateEnv(): Readonly<BackendEnv> {
     // Reject STELLAR_NETWORK=testnet in production
     if (data.STELLAR_NETWORK === 'testnet' || data.STELLAR_NETWORK === 'futurenet') {
       prodErrors.push(`STELLAR_NETWORK is set to "${data.STELLAR_NETWORK}"`);
+    }
+
+    if (data.SPONSORED_AGENT_ACCOUNTS_ENABLED === 'true') {
+      if (!data.STELLAR_USDC_ISSUER) prodErrors.push('STELLAR_USDC_ISSUER is required when sponsored agent accounts are enabled');
+      if (!data.STELLAR_SPONSOR_SECRET_KEY && !data.STELLAR_SECRET_KEY) prodErrors.push('STELLAR_SPONSOR_SECRET_KEY or STELLAR_SECRET_KEY is required when sponsored agent accounts are enabled');
+      if (data.SECRET_PROVIDER_TYPE === 'local') prodErrors.push('SECRET_PROVIDER_TYPE must be aws or vault when sponsored agent accounts are enabled in production');
+      if (data.ENABLE_BLOCKCHAIN === 'false') prodErrors.push('ENABLE_BLOCKCHAIN must be true when sponsored agent accounts are enabled');
     }
 
     // Reject ENABLE_TESTNET_ACTIONS in production

@@ -136,6 +136,7 @@ function scopeTaxonomyCode(code: ScopeRejectionError['code']): TaxonomyCode {
     case 'grant_revoked':
       return 'GATEWAY_KEY_REVOKED';
     case 'missing_scope':
+    case 'grant_not_found':
     case 'registry_unavailable':
     default:
       return 'GATEWAY_SCOPE_DENIED';

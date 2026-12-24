@@ -1,4 +1,4 @@
-import { AgentRegistryGrant, ScopeCheckRequest, ScopeRejectionError } from './types';
+import { AgentRegistryGrant, GrantNotFoundError, ScopeCheckRequest, ScopeRejectionError } from './types';
 
 interface CacheEntry {
   grant: AgentRegistryGrant;
@@ -56,6 +56,12 @@ export class ScopeEnforcer {
     } catch (error) {
       if (error instanceof ScopeRejectionError) {
         throw error;
+      }
+      // The registry answered: this agent has no grant. That is an auth
+      // failure, so it must not look like an outage clients should retry.
+      if (error instanceof GrantNotFoundError) {
+        this.cache.delete(request.agentId);
+        throw new ScopeRejectionError('grant_not_found', 'agent has no registry grant');
       }
       // If refresh fails, fail closed even if a stale cache entry exists.
       if (!cached || nowMs >= cached.hardExpiryMs) {
