@@ -1159,3 +1159,17 @@ fn split_recipient_missing_trustline_reverts_finalisation() {
     client.finalize(&channel_id, &1);
     assert_eq!(client.get_channel(&channel_id).unwrap().state, ChannelState::Closed);
 }
+
+// ── Overflow tests ──────────────────────────────────────────────────────────
+
+#[test]
+fn top_up_overflow_returns_typed_error() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+
+    // balance_a starts at 100; adding i128::MAX overflows.
+    let result = client.try_top_up(&channel_id, &i128::MAX, &depositor);
+    assert_eq!(result, Err(Ok(Error::BalanceOverflow)));
+}
