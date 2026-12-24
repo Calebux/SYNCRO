@@ -479,6 +479,48 @@ impl PaymentChannelContract {
         Ok(())
     }
 
+    /// Validate that both channel parties have signed off on a newer state and
+    /// apply it atomically: update balances, sequence, transition to `Dispute`,
+    /// and **reset** the dispute deadline to `now + channel.dispute_window`.
+    ///
+    /// This is the single shared path for accepting a newer dual-signed state
+    /// used by both `dispute` and `watchtower_submit`.  Callers are responsible
+    /// for the state-guard and deadline-guard checks that are specific to each
+    /// entry point.
+    fn accept_newer_state(
+        channel: &mut PaymentChannel,
+        env: &Env,
+        balance_a: i128,
+        balance_b: i128,
+        higher_seq: u64,
+        sig_a: &Address,
+        sig_b: &Address,
+    ) -> Result<(), Error> {
+        // Strictly increasing — equal nonce is also rejected.
+        if higher_seq <= channel.sequence {
+            return Err(Error::StaleState);
+        }
+        if !((sig_a == &channel.depositor && sig_b == &channel.counterparty)
+            || (sig_a == &channel.counterparty && sig_b == &channel.depositor))
+        {
+            return Err(Error::Unauthorized);
+        }
+
+        sig_a.require_auth();
+        sig_b.require_auth();
+
+        let now = env.ledger().timestamp();
+
+        channel.balance_a = balance_a;
+        channel.balance_b = balance_b;
+        channel.sequence = higher_seq;
+        channel.state = ChannelState::Dispute;
+        // Reset deadline so the other party always gets a full window to respond.
+        channel.dispute_deadline = now + channel.dispute_window;
+
+        Ok(())
+    }
+
     /// Submit a newer dual-signed state to counter a stale `initiate_close`.
     ///
     /// On success the dispute deadline is **reset** to `now + channel.dispute_window`
@@ -505,29 +547,20 @@ impl PaymentChannelContract {
         if channel.state != ChannelState::Closing {
             return Err(Error::InvalidState);
         }
-        // Strictly increasing — same nonce as close attempt is also rejected.
-        if higher_seq <= channel.sequence {
-            return Err(Error::StaleState);
-        }
         let now = env.ledger().timestamp();
         if now > channel.dispute_deadline {
             return Err(Error::DisputeWindowExpired);
         }
-        if !((sig_a == channel.depositor && sig_b == channel.counterparty)
-            || (sig_a == channel.counterparty && sig_b == channel.depositor))
-        {
-            return Err(Error::Unauthorized);
-        }
 
-        sig_a.require_auth();
-        sig_b.require_auth();
-
-        channel.balance_a = balance_a;
-        channel.balance_b = balance_b;
-        channel.sequence = higher_seq;
-        channel.state = ChannelState::Dispute;
-        // Reset deadline so the initiator has a full window to respond.
-        channel.dispute_deadline = now + channel.dispute_window;
+        Self::accept_newer_state(
+            &mut channel,
+            &env,
+            balance_a,
+            balance_b,
+            higher_seq,
+            &sig_a,
+            &sig_b,
+        )?;
 
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
         env.events().publish(
@@ -902,6 +935,10 @@ impl PaymentChannelContract {
     /// The caller must be a registered watchtower (not a channel party).
     /// Principal still settles only to `depositor` / `counterparty` on
     /// `finalize`; the watchtower may receive at most the reserved bounty.
+    ///
+    /// On success the dispute deadline is **reset** to `now + channel.dispute_window`
+    /// (the same behaviour as `dispute`), so the other party always gets a full
+    /// window to respond after any counter-move.
     pub fn watchtower_submit(
         env: Env,
         channel_id: u64,
@@ -923,9 +960,6 @@ impl PaymentChannelContract {
         if env.ledger().timestamp() > channel.dispute_deadline {
             return Err(Error::DisputeWindowExpired);
         }
-        if sequence_number <= channel.sequence {
-            return Err(Error::StaleState);
-        }
         if balance_a < 0 || balance_b < 0 {
             return Err(Error::InvalidAmount);
         }
@@ -935,25 +969,22 @@ impl PaymentChannelContract {
         if !towers.iter().any(|t| t == watchtower) {
             return Err(Error::NotWatchtower);
         }
-        if !((sig_a == channel.depositor && sig_b == channel.counterparty)
-            || (sig_a == channel.counterparty && sig_b == channel.depositor))
-        {
-            return Err(Error::Unauthorized);
-        }
 
-        sig_a.require_auth();
-        sig_b.require_auth();
+        Self::accept_newer_state(
+            &mut channel,
+            &env,
+            balance_a,
+            balance_b,
+            sequence_number,
+            &sig_a,
+            &sig_b,
+        )?;
 
         let bounty: i128 = syncro_common::ttl::persistent_get(&env, &DataKey::WatchtowerBounty(channel_id))
             .unwrap_or(0);
         let paid: bool = syncro_common::ttl::persistent_get(&env, &DataKey::BountyPaid(channel_id))
             .unwrap_or(false);
 
-        // EFFECTS — persist dispute state and mark bounty paid before transfer.
-        channel.balance_a = balance_a;
-        channel.balance_b = balance_b;
-        channel.sequence = sequence_number;
-        channel.state = ChannelState::Dispute;
         syncro_common::ttl::persistent_set(&env, &DataKey::Channel(channel_id), &channel);
 
         if bounty > 0 && !paid {
