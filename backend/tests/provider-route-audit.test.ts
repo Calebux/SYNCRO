@@ -119,12 +119,12 @@ describe('Provider route audit events (issue #1700)', () => {
       method: 'POST',
       unit: 'call',
       price: 0.01,
-      quantityExtractor: '$.usage.calls',
+      quantityExtractor: 'json:usage.calls',
     });
 
     const { version } = store.reviseRoute(provider.providerId, route.routeId, {
       price: 0.05,
-      quantityExtractor: '$.usage.tokens',
+      quantityExtractor: 'json:usage.tokens',
     });
     expect(version.price).toBe(0.05);
 
@@ -173,12 +173,12 @@ describe('Provider route audit events (issue #1700)', () => {
       method: 'POST',
       unit: 'call',
       price: 0.01,
-      quantityExtractor: '$.usage.calls',
+      quantityExtractor: 'json:usage.calls',
     });
 
     const { version } = store.reviseRoute(provider.providerId, route.routeId, {
       price: 0.05,
-      quantityExtractor: '$.usage.tokens',
+      quantityExtractor: 'json:usage.tokens',
     });
 
     const update = seen.find((e) => e.kind === 'updated');
@@ -198,8 +198,8 @@ describe('Provider route audit events (issue #1700)', () => {
     const metadata = row.metadata as Record<string, unknown>;
     expect(metadata.oldPrice).toBe(0.01);
     expect(metadata.newPrice).toBe(0.05);
-    expect(metadata.oldQuantityExtractor).toBe('$.usage.calls');
-    expect(metadata.newQuantityExtractor).toBe('$.usage.tokens');
+    expect(metadata.oldQuantityExtractor).toBe('json:usage.calls');
+    expect(metadata.newQuantityExtractor).toBe('json:usage.tokens');
     expect(metadata.rateCardVersion).toBe(version.versionId);
     expect(verifyChainRows(table.rows)).toMatchObject({ valid: true });
   });
