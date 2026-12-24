@@ -14,8 +14,14 @@ import { DegradedAdmissionController } from '../../../packages/metering/src/degr
 import { FileDegradedUsageLog } from '../../../packages/metering/src/degraded-log';
 import { RateLimiter } from '../../../packages/metering/src/rate-limit';
 import { sendGatewayError } from '../errors/gateway-error-response';
+import { sendProviderError } from '../errors/provider-error-response';
 import { authenticateProvider } from '../middleware/provider-auth';
-import { ROUTE_UNITS } from '../v3/pricing';
+import type { ProviderAuthenticatedRequest } from '../middleware/provider-auth';
+import { getRequestId } from '../middleware/requestContext';
+import type { RequestWithContext } from '../middleware/requestContext';
+import { ROUTE_UNITS, calculateChargeStroops, roundBillableUnits } from '../v3/pricing';
+import { toProviderView } from '../v3/types';
+import { resolvePayoutCoolingOffMs } from '../constants/payout';
 
 const degradedModeFields = {
   failMode: z.enum(['fail_open', 'fail_closed']).optional(),
@@ -144,11 +150,18 @@ const registerProviderSchema = z.object({
   rateLimit: z.object(rateLimitFields).optional(),
 });
 
+const pricingTierSchema = z.object({
+  upToUnits: z.number().int().positive().safe().nullable(),
+  priceStroops: z.number().int().positive().safe(),
+});
+
 const registerRouteSchema = z.object({
   pathPattern: z.string().min(1),
   method: z.string().min(1),
   unit: z.enum(ROUTE_UNITS),
   priceStroops: z.number().int().positive().safe(),
+  freeUnits: z.number().int().nonnegative().safe().optional(),
+  tiers: z.array(pricingTierSchema).min(1).optional(),
   maxBillableUnits: z.number().int().positive().safe().optional(),
   quantityExtractor: z.string().min(1).default('constant:1'),
   /** Per-route rate-limit override; inherits the provider default (#1447). */
@@ -161,6 +174,8 @@ const reviseRouteSchema = z
     method: z.string().min(1).optional(),
     unit: z.enum(ROUTE_UNITS).optional(),
     priceStroops: z.number().int().positive().safe().optional(),
+    freeUnits: z.number().int().nonnegative().safe().optional(),
+    tiers: z.array(pricingTierSchema).min(1).optional(),
     maxBillableUnits: z.number().int().positive().safe().optional(),
     quantityExtractor: z.string().min(1).optional(),
     effectiveFrom: z.string().datetime().optional(),
@@ -169,6 +184,23 @@ const reviseRouteSchema = z
   .refine((value) => Object.values(value).some((field) => field !== undefined), {
     message: 'at least one route field is required',
   });
+
+const pricingSimulationSchema = z.object({
+  routeId: z.string().uuid(),
+  source: z.enum(['historical', 'hypothetical']),
+  priceStroops: z.number().int().positive().safe(),
+  freeUnits: z.number().int().nonnegative().safe().default(0),
+  tiers: z.array(pricingTierSchema).min(1).optional(),
+  platformFeeBps: z.number().int().min(0).max(10_000).default(0),
+  traffic: z.array(z.object({
+    agentId: z.string().min(1),
+    calls: z.number().int().positive().max(100_000).safe(),
+    unitsPerCall: z.number().finite().nonnegative(),
+  })).optional(),
+}).refine((value) => value.source !== 'hypothetical' || (value.traffic?.length ?? 0) > 0, {
+  message: 'hypothetical traffic requires at least one agent profile',
+  path: ['traffic'],
+});
 
 const dryRunRouteSchema = z.object({
   method: z.string().min(1),
@@ -180,10 +212,17 @@ const payoutAddressSchema = z.object({
   challengeId: z.string().uuid().optional(),
 });
 
+const payoutChangeChallengeSchema = z.object({
+  newAddress: z.string().min(1),
+});
+
+const payoutChangeVerifySchema = z.object({
+  signature: z.string().min(1),
+});
+
 const payoutChangeSchema = z.object({
   newAddress: z.string().min(1),
   challengeId: z.string().uuid(),
-  coolingOffMs: z.number().int().positive().default(86_400_000),
 });
 
 function routeParam(value: string | string[] | undefined): string {
@@ -237,6 +276,37 @@ function requireProviderAuth(req: Request, res: Response, next: NextFunction): v
   }
 
   next();
+}
+
+/**
+ * Audit context for payout-change actions (#1972).
+ *
+ * The actor is the authenticated provider established by
+ * `authenticateProvider`, never the spoofable `x-syncro-agent-id` header the
+ * routes used to trust. The request id and source IP are recorded alongside
+ * it so the audit trail pins the change to a specific request and origin.
+ *
+ * Callers must sit behind `requireProviderAuth`, which guarantees
+ * `req.provider` is populated.
+ */
+function payoutAuditContext(req: Request): {
+  requestedBy: string;
+  correlationId?: string;
+  ipAddress?: string;
+  userAgent?: string;
+} {
+  const providerId = (req as ProviderAuthenticatedRequest).provider?.providerId;
+  if (!providerId) {
+    // requireProviderAuth rejects unauthenticated callers before we get here;
+    // this is defence in depth so we never fall back to an untrusted value.
+    throw new Error('provider authentication required');
+  }
+  return {
+    requestedBy: providerId,
+    correlationId: getRequestId() ?? (req as RequestWithContext).requestId,
+    ipAddress: req.ip,
+    userAgent: req.headers['user-agent'] as string | undefined,
+  };
 }
 
 const paidCallSchema = z.object({
@@ -395,17 +465,40 @@ router.post('/providers', async (req: Request, res: Response) => {
   } catch (error) {
     return res.status(400).json({ error: error instanceof Error ? error.message : 'invalid upstreamBaseUrl' });
   }
-  const provider = service.registerProvider(parsed.data);
-  return res.status(201).json({ data: provider });
+  const { provider, secret } = service.registerProvider(parsed.data);
+  // The authentication secret is returned exactly once — here, at registration
+  // (#1973, #1974). Only its hash is stored; every other route returns
+  // `toProviderView(provider)`, which carries no secret.
+  return res.status(201).json({
+    data: { ...toProviderView(provider), providerSecret: secret },
+  });
+});
+
+// ── Provider key rotation (owner only) ──────────────────────────────
+
+/**
+ * Rotate the provider's authentication key (#1974). Issues a new key and keeps
+ * the current one valid for a grace window so the provider can switch over
+ * without downtime. Like registration, the new secret is returned exactly once.
+ */
+router.post('/providers/:providerId/rotate-secret', requireProviderAuth, (req: Request, res: Response) => {
+  try {
+    const { provider, secret } = service.rotateProviderSecret(routeParam(req.params.providerId));
+    return res.status(201).json({
+      data: { ...toProviderView(provider), providerSecret: secret },
+    });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
 });
 
 // ── Provider read (owner only) ──────────────────────────────────────
 
 router.get('/providers/:providerId', requireProviderAuth, (req: Request, res: Response) => {
   try {
-    return res.json({ data: service.readProvider(routeParam(req.params.providerId)) });
+    return res.json({ data: toProviderView(service.readProvider(routeParam(req.params.providerId))) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -424,8 +517,8 @@ router.patch('/providers/:providerId/payout-address', requireProviderAuth, async
       providerId: routeParam(req.params.providerId),
       newAddress: parsed.data.payoutAddress,
       challengeId: parsed.data.challengeId,
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
-      coolingOffMs: 86_400_000,
+      coolingOffMs: resolvePayoutCoolingOffMs(),
+      ...payoutAuditContext(req),
     });
     return res.status(201).json({ data: change });
   } catch (error) {
@@ -434,6 +527,41 @@ router.patch('/providers/:providerId/payout-address', requireProviderAuth, async
 });
 
 // ── Payout change flow (owner only) ─────────────────────────────────
+
+/**
+ * Step 1: issue a one-time challenge bound to this provider and the new
+ * address. Step 2: the new address signs it. Only then is the returned
+ * challengeId accepted by POST /payout-change, and only once.
+ */
+router.post('/providers/:providerId/payout-change-challenge', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeChallengeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    const challenge = service.createPayoutChangeChallenge(routeParam(req.params.providerId), parsed.data.newAddress);
+    return res.status(201).json({ data: challenge });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
+
+router.post('/providers/:providerId/payout-change-challenge/:challengeId/verify', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeVerifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    service.verifyPayoutChangeChallenge(
+      routeParam(req.params.providerId),
+      routeParam(req.params.challengeId),
+      parsed.data.signature,
+    );
+    return res.json({ data: { challengeId: routeParam(req.params.challengeId), verified: true } });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
 
 router.post('/providers/:providerId/payout-change', requireProviderAuth, async (req: Request, res: Response) => {
   const parsed = payoutChangeSchema.safeParse(req.body);
@@ -445,8 +573,8 @@ router.post('/providers/:providerId/payout-change', requireProviderAuth, async (
       providerId: routeParam(req.params.providerId),
       newAddress: parsed.data.newAddress,
       challengeId: parsed.data.challengeId,
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
-      coolingOffMs: parsed.data.coolingOffMs,
+      coolingOffMs: resolvePayoutCoolingOffMs(),
+      ...payoutAuditContext(req),
     });
     return res.status(201).json({ data: change });
   } catch (error) {
@@ -459,7 +587,7 @@ router.post('/providers/:providerId/payout-change/:changeId/cancel', requireProv
     const change = await service.cancelPendingPayoutChange({
       providerId: routeParam(req.params.providerId),
       changeId: routeParam(req.params.changeId),
-      requestedBy: req.headers['x-syncro-agent-id'] as string ?? 'unknown',
+      ...payoutAuditContext(req),
     });
     return res.json({ data: change });
   } catch (error) {
@@ -472,8 +600,9 @@ router.post('/providers/:providerId/payout-change/:changeId/apply', requireProvi
     const provider = await service.applyPendingPayoutChange({
       providerId: routeParam(req.params.providerId),
       changeId: routeParam(req.params.changeId),
+      ...payoutAuditContext(req),
     });
-    return res.json({ data: provider });
+    return res.json({ data: toProviderView(provider) });
   } catch (error) {
     return sendServiceError(res, error);
   }
@@ -530,16 +659,33 @@ router.patch('/providers/:providerId/rate-limit', requireProviderAuth, (req: Req
 });
 
 /**
- * Current degraded posture (#1444): whether the counter store is down, which
- * providers are refusing, and how much unbilled exposure each has spent.
- * This is the endpoint the console reads.
+ * Current degraded posture for the authenticated provider (#1444, #1975).
+ *
+ * Provider-scoped: the caller must present its `x-provider-key`, and the
+ * response carries only its own unbilled-exposure counters — never another
+ * provider's numbers, the platform totals, or the server-side log path. The
+ * shared outage flags (`degraded`, `outageId`, `enteredAt`,
+ * `counterStoreAvailable`) are included so the provider can interpret them.
  */
-router.get('/gateway/degraded', (_req: Request, res: Response) => {
+router.get('/gateway/degraded', authenticateProvider(providerStore), (req: Request, res: Response) => {
+  const providerId = (req as ProviderAuthenticatedRequest).provider?.providerId;
+  if (!providerId) {
+    return res.status(401).json({
+      error: 'Unauthorized',
+      message: 'Provider authentication required',
+    });
+  }
+
+  const snapshot = degradedAdmission.snapshot();
+  const provider = snapshot.providers.find((entry) => entry.providerId === providerId) ?? null;
+
   return res.json({
     data: {
-      ...degradedAdmission.snapshot(),
+      degraded: snapshot.degraded,
+      outageId: snapshot.outageId,
+      enteredAt: snapshot.enteredAt,
       counterStoreAvailable: counterStoreHealth.isAvailable(),
-      logPath: degradedUsageLog.filePath,
+      provider,
     },
   });
 });
@@ -550,7 +696,7 @@ router.get('/providers/:providerId/routes', requireProviderAuth, (req: Request, 
   try {
     return res.json({ data: service.listRoutes(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -571,6 +717,98 @@ router.get('/providers/:providerId/rate-cards', requireProviderAuth, (req: Reque
   try {
     return res.json({ data: service.listRateCards(routeParam(req.params.providerId)) });
   } catch (error) {
+    return sendProviderError(res, error);
+  }
+});
+
+router.post('/providers/:providerId/pricing-simulator', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = pricingSimulationSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+
+  try {
+    const providerId = routeParam(req.params.providerId);
+    const route = service.listRoutes(providerId).find((item) => item.routeId === parsed.data.routeId);
+    if (!route) return res.status(404).json({ error: 'route not found' });
+    const current = route.applicableVersion;
+    if (!current) return res.status(409).json({ error: 'route has no applicable rate-card version' });
+
+    const profiles = new Map<string, {
+      agentId: string;
+      calls: number;
+      quantities: number[] | null;
+      unitsPerCall: number | null;
+    }>();
+    if (parsed.data.source === 'historical') {
+      for (const settlement of service.listSettlements(providerId).filter((row) => row.routeId === parsed.data.routeId)) {
+        // New settlements retain the authenticated agent identity. Keep a
+        // channel-scoped fallback for historical records created before attribution.
+        const key = settlement.agentId ? `agent:${settlement.agentId}` : `legacy-channel:${settlement.channelId || 'unknown-channel'}`;
+        const profile = profiles.get(key) ?? {
+          agentId: settlement.agentId || `Unattributed (${settlement.channelId || 'unknown channel'})`,
+          calls: 0,
+          quantities: [],
+          unitsPerCall: null,
+        };
+        profile.calls += 1;
+        profile.quantities!.push(settlement.quantity);
+        profiles.set(key, profile);
+      }
+    } else {
+      for (const traffic of parsed.data.traffic ?? []) {
+        profiles.set(traffic.agentId, {
+          agentId: traffic.agentId,
+          calls: traffic.calls,
+          quantities: null,
+          unitsPerCall: traffic.unitsPerCall,
+        });
+      }
+    }
+
+    const draftSchedule = { freeUnits: parsed.data.freeUnits, tiers: parsed.data.tiers };
+    const currentSchedule = { freeUnits: current.freeUnits ?? 0, tiers: current.tiers };
+    const rows = [...profiles.values()].map((profile) => {
+      const draftGross = profile.quantities
+        ? profile.quantities.reduce((sum, quantity) => sum + calculateChargeStroops(parsed.data.priceStroops, roundBillableUnits(quantity), draftSchedule), 0)
+        : calculateChargeStroops(parsed.data.priceStroops, roundBillableUnits(profile.unitsPerCall ?? 0), draftSchedule) * profile.calls;
+      const currentGross = profile.quantities
+        ? profile.quantities.reduce((sum, quantity) => sum + calculateChargeStroops(current.priceStroops, roundBillableUnits(quantity), currentSchedule), 0)
+        : calculateChargeStroops(current.priceStroops, roundBillableUnits(profile.unitsPerCall ?? 0), currentSchedule) * profile.calls;
+      if (!Number.isSafeInteger(draftGross) || !Number.isSafeInteger(currentGross)) {
+        throw new RangeError('projected revenue exceeds safe integer stroops');
+      }
+      const fee = Number((BigInt(draftGross) * BigInt(parsed.data.platformFeeBps)) / 10_000n);
+      if (!Number.isSafeInteger(fee)) throw new RangeError('projected fee exceeds safe integer stroops');
+      return {
+        agentId: profile.agentId,
+        calls: profile.calls,
+        draftGrossStroops: draftGross,
+        draftPlatformFeeStroops: fee,
+        draftProviderNetStroops: draftGross - fee,
+        currentGrossStroops: currentGross,
+        differenceStroops: draftGross - currentGross,
+      };
+    });
+    const totals = rows.reduce((sum, row) => ({
+      calls: sum.calls + row.calls,
+      draftGrossStroops: sum.draftGrossStroops + row.draftGrossStroops,
+      draftPlatformFeeStroops: sum.draftPlatformFeeStroops + row.draftPlatformFeeStroops,
+      draftProviderNetStroops: sum.draftProviderNetStroops + row.draftProviderNetStroops,
+      currentGrossStroops: sum.currentGrossStroops + row.currentGrossStroops,
+      differenceStroops: sum.differenceStroops + row.differenceStroops,
+    }), { calls: 0, draftGrossStroops: 0, draftPlatformFeeStroops: 0, draftProviderNetStroops: 0, currentGrossStroops: 0, differenceStroops: 0 });
+    if (Object.values(totals).some((value) => !Number.isSafeInteger(value))) {
+      throw new RangeError('projected totals exceed safe integer precision');
+    }
+
+    return res.json({ data: {
+      source: parsed.data.source,
+      feeRateBps: parsed.data.platformFeeBps,
+      feeIsEstimate: true,
+      currentRateCardVersion: current.versionId,
+      rows,
+      totals,
+    } });
+  } catch (error) {
     return sendServiceError(res, error);
   }
 });
@@ -579,7 +817,7 @@ router.get('/providers/:providerId/settlements', requireProviderAuth, (req: Requ
   try {
     return res.json({ data: service.listSettlements(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -587,7 +825,7 @@ router.get('/providers/:providerId/revenue', requireProviderAuth, (req: Request,
   try {
     return res.json({ data: service.revenue(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -609,7 +847,7 @@ router.post('/providers/:providerId/payout-verify', (req: Request, res: Response
   }
   try {
     const provider = service.verifyPayoutChallenge(routeParam(req.params.providerId), signature);
-    return res.json({ data: provider });
+    return res.json({ data: toProviderView(provider) });
   } catch (error) {
     return res.status(400).json({ error: error instanceof Error ? error.message : 'verification failed' });
   }

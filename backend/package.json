@@ -1,5 +1,5 @@
 {
-  "name":"@therapotics/backend",
+  "name":"@syncro/backend",
   "version":"0.0.0",
   "private":true,
   "type":"module",
@@ -12,7 +12,7 @@
     "start":"node dist/index.js"
   },
   "dependencies":{
-    "@therapotics/metering":"*",
+    "@syncro/metering":"*",
     "googleapis":"^186.0.0"
   },
   "devDependencies":{

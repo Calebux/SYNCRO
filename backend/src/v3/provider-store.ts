@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Keypair } from '@stellar/stellar-sdk';
 import { DEFAULT_DEGRADED_POLICY } from '../../../packages/metering/src/degraded-admission';
 import { normalizeRateLimitPolicy, type RateLimitPolicy } from '../../../packages/metering/src/rate-limit';
 import {
@@ -8,12 +9,26 @@ import {
   ProviderRegistration,
   ProviderRevenue,
   ProviderRouteView,
+  ProviderSecretCredential,
   ProviderSettlement,
   RateCardVersion,
   RegisteredRoute,
   SettlementStatus,
 } from './types';
-import { assertPositiveSafeInteger, ROUTE_UNITS, type RouteUnit } from './pricing';
+import { assertPositiveSafeInteger, ROUTE_UNITS, validatePricingSchedule, type PricingTier, type RouteUnit } from './pricing';
+import { generateProviderKey, parseProviderKey, secretMatchesHash } from './provider-credentials';
+
+/** Default rotation grace window: a superseded key keeps working for 24h. */
+export const DEFAULT_SECRET_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Result of minting a provider key (#1974). The plaintext `secret` is present
+ * only here, to be returned to the provider exactly once; it is never stored.
+ */
+export interface IssuedProviderCredential {
+  provider: ProviderRegistration;
+  secret: string;
+}
 
 export interface RegisterProviderInput {
   identity: string;
@@ -47,6 +62,8 @@ export interface RegisterRouteInput {
   unit: RouteUnit;
   /** Integer stroops per billable unit. */
   priceStroops: number;
+  freeUnits?: number;
+  tiers?: PricingTier[];
   maxBillableUnits?: number;
   quantityExtractor: string;
   /** Optional per-route rate-limit override; inherits the provider default (#1447). */
@@ -58,6 +75,8 @@ export interface ReviseRouteInput {
   method?: string;
   unit?: RouteUnit;
   priceStroops?: number;
+  freeUnits?: number;
+  tiers?: PricingTier[];
   maxBillableUnits?: number;
   quantityExtractor?: string;
   effectiveFrom?: string;
@@ -80,6 +99,7 @@ export interface RecordSettlementInput {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
+  agentId?: string;
 }
 
 /** Input for creating a pending payout address change (requires verified challenge). */
@@ -87,21 +107,50 @@ export interface CreatePayoutChangeInput {
   providerId: string;
   newAddress: string;
   challengeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
   requestedBy: string;
   coolingOffMs: number;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
 }
 
 /** Input for cancelling a pending payout address change. */
 export interface CancelPayoutChangeInput {
   providerId: string;
   changeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
   requestedBy: string;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
 }
 
 /** Input for applying a pending payout address change after the cooling-off window. */
 export interface ApplyPayoutChangeInput {
   providerId: string;
   changeId: string;
+  /** Audit actor — the authenticated provider id (#1972). */
+  requestedBy: string;
+  /** Request id recorded on the audit entry (#1972). */
+  correlationId?: string;
+  /** Source IP recorded on the audit entry (#1972). */
+  ipAddress?: string;
+  userAgent?: string;
+}
+
+/**
+ * Input for an operator override that shortens a pending payout change's
+ * cooling-off window (#1971). `coolingOffMs` must already be floored by the
+ * caller; the store only ever brings an apply time forward.
+ */
+export interface ShortenPayoutChangeCoolingOffInput {
+  changeId: string;
+  coolingOffMs: number;
 }
 
 function nowIso(): string {
@@ -151,29 +200,56 @@ export interface ProviderRouteChangeEvent {
  */
 export type ProviderRouteAuditSink = (event: ProviderRouteChangeEvent) => void;
 
+/** How long a payout-change challenge stays valid after it is issued. */
+export const PAYOUT_CHANGE_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * A one-time challenge that proves control of a *new* payout address. It is
+ * bound to one provider and one address, must be signed by that address, and
+ * can be spent on exactly one payout change.
+ */
+export interface PayoutChangeChallenge {
+  challengeId: string;
+  providerId: string;
+  newAddress: string;
+  /** The exact text the new address must sign. */
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
+  verifiedAt: string | null;
+  usedAt: string | null;
+}
+
 export class InMemoryProviderStore {
   private readonly providers = new Map<string, ProviderRegistration>();
   private readonly routes = new Map<string, RegisteredRoute>();
   private readonly rateCards = new Map<string, RateCardVersion>();
   private readonly settlements = new Map<string, ProviderSettlement>();
   private readonly pendingPayoutChanges = new Map<string, PendingPayoutChange>();
+  /** Index from a key's public `keyId` to its provider, for O(1) auth lookup. */
+  private readonly credentialIndex = new Map<string, string>();
+  private readonly payoutChangeChallenges = new Map<string, PayoutChangeChallenge>();
   private readonly auditSink?: ProviderRouteAuditSink;
+  private readonly clock: () => number;
 
-  constructor(auditSink?: ProviderRouteAuditSink) {
+  constructor(auditSink?: ProviderRouteAuditSink, clock: () => number = Date.now) {
     this.auditSink = auditSink;
+    this.clock = clock;
   }
 
   private emitRouteChange(event: ProviderRouteChangeEvent): void {
     this.auditSink?.(event);
   }
 
-  registerProvider(input: RegisterProviderInput): ProviderRegistration {
+  registerProvider(input: RegisterProviderInput): IssuedProviderCredential {
     const providerId = randomUUID();
-    const providerSecret = randomUUID();
     const createdAt = nowIso();
+    const minted = generateProviderKey();
     const record: ProviderRegistration = {
       providerId,
-      providerSecret,
+      secretCredentials: [
+        { keyId: minted.keyId, secretHash: minted.secretHash, createdAt, expiresAt: null },
+      ],
       identity: input.identity,
       payoutAddress: input.payoutAddress,
       upstreamBaseUrl: input.upstreamBaseUrl,
@@ -187,21 +263,83 @@ export class InMemoryProviderStore {
       updatedAt: createdAt,
     };
     this.providers.set(providerId, record);
-    return record;
+    this.credentialIndex.set(minted.keyId, providerId);
+    return { provider: record, secret: minted.key };
   }
 
   getProvider(providerId: string): ProviderRegistration | null {
     return this.providers.get(providerId) ?? null;
   }
 
-  /** Look up a provider by its secret key (for provider auth). */
-  getProviderBySecret(secret: string): ProviderRegistration | null {
-    for (const provider of this.providers.values()) {
-      if (provider.providerSecret === secret) {
-        return provider;
+  /**
+   * Look up a provider by a presented key (for provider auth). The key's public
+   * prefix selects a single credential via the index; the secret is then
+   * verified in constant time against the stored hash. Expired (rotated-out,
+   * past grace) credentials never authenticate.
+   */
+  getProviderBySecret(key: string): ProviderRegistration | null {
+    const parsed = parseProviderKey(key);
+    if (!parsed) return null;
+    const providerId = this.credentialIndex.get(parsed.keyId);
+    if (!providerId) return null;
+    const provider = this.providers.get(providerId);
+    if (!provider) return null;
+    const credential = provider.secretCredentials.find((c) => c.keyId === parsed.keyId);
+    if (!credential) return null;
+    if (this.isExpired(credential, this.clock())) return null;
+    if (!secretMatchesHash(parsed.secret, credential.secretHash)) return null;
+    return provider;
+  }
+
+  /**
+   * Rotate a provider's key (#1974). A fresh key is issued and becomes the
+   * active credential; the previously active key(s) keep working until
+   * `graceMs` has elapsed, so a provider can roll the new key out without an
+   * outage. The new plaintext key is returned exactly once.
+   */
+  rotateProviderSecret(
+    providerId: string,
+    graceMs: number = DEFAULT_SECRET_GRACE_MS,
+  ): IssuedProviderCredential {
+    const provider = this.getProvider(providerId);
+    if (!provider) {
+      throw new Error('provider not found');
+    }
+    const now = this.clock();
+    const grace = Math.max(0, graceMs);
+    const graceExpiry = new Date(now + grace).toISOString();
+    for (const credential of provider.secretCredentials) {
+      if (credential.expiresAt === null) {
+        credential.expiresAt = graceExpiry;
       }
     }
-    return null;
+    const minted = generateProviderKey();
+    provider.secretCredentials.push({
+      keyId: minted.keyId,
+      secretHash: minted.secretHash,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: null,
+    });
+    this.credentialIndex.set(minted.keyId, providerId);
+    this.pruneExpiredCredentials(provider, now);
+    provider.updatedAt = new Date(now).toISOString();
+    this.providers.set(providerId, provider);
+    return { provider, secret: minted.key };
+  }
+
+  private isExpired(credential: ProviderSecretCredential, now: number): boolean {
+    return credential.expiresAt !== null && Date.parse(credential.expiresAt) <= now;
+  }
+
+  /** Drop credentials whose grace window has fully elapsed, and their index entries. */
+  private pruneExpiredCredentials(provider: ProviderRegistration, now: number): void {
+    provider.secretCredentials = provider.secretCredentials.filter((credential) => {
+      if (this.isExpired(credential, now)) {
+        this.credentialIndex.delete(credential.keyId);
+        return false;
+      }
+      return true;
+    });
   }
 
   saveProvider(provider: ProviderRegistration): void {
@@ -229,6 +367,75 @@ export class InMemoryProviderStore {
   }
 
   /**
+   * Issue a one-time challenge for moving this provider's payouts to
+   * `newAddress`. The caller must sign `challenge` with the new address's key
+   * and pass the signature to `verifyPayoutChangeChallenge` before the
+   * returned `challengeId` is accepted by `createPendingPayoutChange`.
+   */
+  issuePayoutChangeChallenge(
+    providerId: string,
+    newAddress: string,
+    ttlMs: number = PAYOUT_CHANGE_CHALLENGE_TTL_MS,
+  ): Pick<PayoutChangeChallenge, 'challengeId' | 'challenge' | 'expiresAt'> {
+    if (!this.getProvider(providerId)) {
+      throw new Error('provider not found');
+    }
+    const address = newAddress.trim();
+    try {
+      Keypair.fromPublicKey(address);
+    } catch {
+      throw new Error('new payout address is not a valid Stellar public key');
+    }
+    const challengeId = randomUUID();
+    const issuedAt = nowIso();
+    const record: PayoutChangeChallenge = {
+      challengeId,
+      providerId,
+      newAddress: address,
+      challenge: `syncro-payout-change:${providerId}:${address}:${challengeId}`,
+      issuedAt,
+      expiresAt: new Date(Date.parse(issuedAt) + ttlMs).toISOString(),
+      verifiedAt: null,
+      usedAt: null,
+    };
+    this.payoutChangeChallenges.set(challengeId, record);
+    return { challengeId, challenge: record.challenge, expiresAt: record.expiresAt };
+  }
+
+  /**
+   * Check that the new address signed the challenge, and mark it verified.
+   * The signature is base64 over the exact `challenge` text.
+   */
+  verifyPayoutChangeChallenge(providerId: string, challengeId: string, signatureBase64: string): void {
+    const record = this.usablePayoutChangeChallenge(providerId, challengeId);
+    const verified = Keypair.fromPublicKey(record.newAddress).verify(
+      Buffer.from(record.challenge),
+      Buffer.from(signatureBase64, 'base64'),
+    );
+    if (!verified) {
+      throw new Error('invalid payout change signature');
+    }
+    record.verifiedAt = nowIso();
+  }
+
+  /** The challenge, if it exists for this provider, is unexpired and unused. */
+  private usablePayoutChangeChallenge(providerId: string, challengeId: string): PayoutChangeChallenge {
+    const record = this.payoutChangeChallenges.get(challengeId);
+    // A challenge issued to another provider is reported as unknown so its
+    // existence does not leak across providers.
+    if (!record || record.providerId !== providerId) {
+      throw new Error('payout change challenge not found');
+    }
+    if (record.usedAt) {
+      throw new Error('payout change challenge has already been used');
+    }
+    if (Date.parse(record.expiresAt) <= Date.now()) {
+      throw new Error('payout change challenge has expired');
+    }
+    return record;
+  }
+
+  /**
    * Create a pending payout address change. Requires a verified
    * challenge id so that a compromised session alone cannot
    * redirect payouts. The change only takes effect after the
@@ -250,6 +457,13 @@ export class InMemoryProviderStore {
     if (provider.payoutAddress === newAddress) {
       throw new Error('new payout address must differ from the current address');
     }
+    const challenge = this.usablePayoutChangeChallenge(input.providerId, input.challengeId);
+    if (challenge.newAddress !== newAddress) {
+      throw new Error('payout change challenge was issued for a different address');
+    }
+    if (!challenge.verifiedAt) {
+      throw new Error('payout change challenge has not been signed by the new address');
+    }
     // Check for an existing pending change that hasn't been applied or cancelled yet
     const existingPending = [...this.pendingPayoutChanges.values()].find(
       (change) => change.providerId === input.providerId && change.status === 'pending',
@@ -257,6 +471,10 @@ export class InMemoryProviderStore {
     if (existingPending) {
       throw new Error('a pending payout change already exists; cancel it first or wait for the cooling-off window');
     }
+
+    // Spend the challenge only once every check has passed, so a rejected
+    // request does not burn it.
+    challenge.usedAt = nowIso();
 
     const changeId = randomUUID();
     const now = new Date().toISOString();
@@ -297,6 +515,29 @@ export class InMemoryProviderStore {
   }
 
   /**
+   * Operator override (#1971): bring a pending payout change's cooling-off
+   * window forward. The new deadline is measured from the override, and the
+   * call is a no-op when it would not actually shorten the existing window.
+   * Callers must floor `coolingOffMs` and write an operator audit entry.
+   */
+  shortenPendingPayoutChangeCoolingOff(input: ShortenPayoutChangeCoolingOffInput): PendingPayoutChange {
+    const change = this.pendingPayoutChanges.get(input.changeId);
+    if (!change) {
+      throw new Error('pending payout change not found');
+    }
+    if (change.status !== 'pending') {
+      throw new Error('pending payout change is not in pending state');
+    }
+    const nextDeadline = new Date(Date.now() + input.coolingOffMs).toISOString();
+    if (Date.parse(nextDeadline) >= Date.parse(change.coolsDownUntil)) {
+      return change;
+    }
+    change.coolsDownUntil = nextDeadline;
+    this.pendingPayoutChanges.set(input.changeId, change);
+    return change;
+  }
+
+  /**
    * Apply a pending payout address change after the cooling-off window.
    * Settlements during the window went to the old address; after this
    * call, new settlements go to the new address.
@@ -308,6 +549,11 @@ export class InMemoryProviderStore {
     }
     if (change.status !== 'pending') {
       throw new Error('pending payout change is not in pending state');
+    }
+    // The cooling-off window is a server-side delay (#1610/#1971): refuse to
+    // apply while it is still running, no matter how the change was created.
+    if (Date.now() < Date.parse(change.coolsDownUntil)) {
+      throw new Error('cooling-off window has not elapsed');
     }
     const provider = this.getProvider(change.providerId);
     if (!provider) {
@@ -332,6 +578,15 @@ export class InMemoryProviderStore {
         (change) => change.providerId === providerId && change.status === 'pending',
       ) ?? null
     );
+  }
+
+  /**
+   * Return a pending payout change by id, or null if none exists or it is no
+   * longer pending.
+   */
+  getPendingPayoutChangeById(changeId: string): PendingPayoutChange | null {
+    const change = this.pendingPayoutChanges.get(changeId);
+    return change && change.status === 'pending' ? change : null;
   }
 
   /**
@@ -394,7 +649,7 @@ export class InMemoryProviderStore {
   registerRoute(input: RegisterRouteInput): RegisteredRoute {
     const method = normalizeMethod(input.method);
     const pattern = input.pathPattern.trim();
-    assertPositiveSafeInteger(input.priceStroops, 'priceStroops');
+    validatePricingSchedule({ freeUnits: input.freeUnits, tiers: input.tiers }, input.priceStroops);
     if (!ROUTE_UNITS.includes(input.unit)) {
       throw new Error(`unit must be one of: ${ROUTE_UNITS.join(', ')}`);
     }
@@ -417,6 +672,8 @@ export class InMemoryProviderStore {
       method,
       unit: input.unit,
       priceStroops: input.priceStroops,
+      freeUnits: input.freeUnits ?? 0,
+      tiers: input.tiers?.map((tier) => ({ ...tier })),
       maxBillableUnits,
       quantityExtractor: input.quantityExtractor,
       scopeKey: buildScopeKey(input.method, pattern),
@@ -440,6 +697,8 @@ export class InMemoryProviderStore {
             ? {
                 unit: applicableVersion.unit,
                 priceStroops: applicableVersion.priceStroops,
+                freeUnits: applicableVersion.freeUnits ?? 0,
+                tiers: applicableVersion.tiers?.map((tier) => ({ ...tier })),
                 maxBillableUnits: applicableVersion.maxBillableUnits,
                 quantityExtractor: applicableVersion.quantityExtractor,
               }
@@ -470,6 +729,8 @@ export class InMemoryProviderStore {
       method: patch.method !== undefined ? normalizeMethod(patch.method) : existing.method,
       unit: patch.unit ?? existing.unit,
       priceStroops: patch.priceStroops !== undefined ? patch.priceStroops : existing.priceStroops,
+      freeUnits: patch.freeUnits !== undefined ? patch.freeUnits : (existing.freeUnits ?? 0),
+      tiers: patch.tiers !== undefined ? patch.tiers.map((tier) => ({ ...tier })) : existing.tiers?.map((tier) => ({ ...tier })),
       maxBillableUnits: patch.maxBillableUnits ?? existing.maxBillableUnits,
       quantityExtractor: patch.quantityExtractor?.trim() || existing.quantityExtractor,
       rateLimit:
@@ -479,7 +740,7 @@ export class InMemoryProviderStore {
     };
     next.scopeKey = buildScopeKey(next.method, next.pathPattern);
 
-    assertPositiveSafeInteger(next.priceStroops, 'priceStroops');
+    validatePricingSchedule({ freeUnits: next.freeUnits, tiers: next.tiers }, next.priceStroops);
     assertPositiveSafeInteger(next.maxBillableUnits, 'maxBillableUnits');
     if (!ROUTE_UNITS.includes(next.unit)) throw new Error(`unit must be one of: ${ROUTE_UNITS.join(', ')}`);
     if (next.quantityExtractor !== 'constant:1' && patch.maxBillableUnits === undefined && existing.maxBillableUnits === 1) {
@@ -505,6 +766,8 @@ export class InMemoryProviderStore {
       next.method === existing.method &&
       next.unit === existing.unit &&
       next.priceStroops === existing.priceStroops &&
+      (next.freeUnits ?? 0) === (existing.freeUnits ?? 0) &&
+      JSON.stringify(next.tiers ?? []) === JSON.stringify(existing.tiers ?? []) &&
       next.maxBillableUnits === existing.maxBillableUnits &&
       next.quantityExtractor === existing.quantityExtractor &&
       next.rateLimit?.requestsPerInterval === existing.rateLimit?.requestsPerInterval &&
@@ -577,6 +840,7 @@ export class InMemoryProviderStore {
       status: input.status,
       meteredAt: input.meteredAt,
       channelId: input.channelId,
+      ...(input.agentId ? { agentId: input.agentId } : {}),
     };
     this.settlements.set(settlement.settlementId, settlement);
     return { ...settlement };
@@ -606,8 +870,8 @@ export class InMemoryProviderStore {
    *
    * Specificity order, comparing `/`-separated segments left to right:
    *   1. at the first differing segment, a static segment beats one
-   *      containing `*` (`/v1/chat` and `/v1/chat/*` both beat `/v1/*`
-   *      and `/v1/*/summary` for the path `/v1/chat/summary`);
+   *      containing a wildcard (`/v1/chat` and `/v1/chat/[wildcard]` both beat
+   *      `/v1/[wildcard]` and `/v1/[wildcard]/summary` for `/v1/chat/summary`);
    *   2. when all shared segments agree, the longer pattern wins;
    *   3. lexicographic pattern order as a final deterministic tie-break
    *      (two identical patterns cannot coexist — registration rejects them).
@@ -668,6 +932,8 @@ export class InMemoryProviderStore {
       sequence,
       label: `v${sequence}`,
       priceStroops: route.priceStroops,
+      freeUnits: route.freeUnits ?? 0,
+      tiers: route.tiers?.map((tier) => ({ ...tier })),
       unit: route.unit,
       maxBillableUnits: route.maxBillableUnits,
       quantityExtractor: route.quantityExtractor,

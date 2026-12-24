@@ -79,6 +79,7 @@ import { startSettlementBatchJob, stopSettlementBatchJob } from './jobs/settleme
 import { startStealthScanJob } from './jobs/stealth-scan-job';
 import { startChannelMonitorJob } from './jobs/channel-monitor-job';
 import { startUsageRetentionJob } from './jobs/usage-retention-job';
+import { startProviderUsageEventsJob } from './jobs/provider-usage-events-job';
 import { startChannelSettlementJob, stopChannelSettlementJob } from './jobs/channel-settlement-job';
 import { startSettlementReconciliationJob, stopSettlementReconciliationJob } from './jobs/settlement-reconciliation-job';
 import { startSettlementSignerBalanceJob, stopSettlementSignerBalanceJob } from './jobs/settlement-signer-balance-job';
@@ -108,6 +109,7 @@ import { errorHandler } from './middleware/errorHandler';
 import { swaggerSpec } from './swagger';
 import privacyMetricsAdminRoutes from './routes/admin/privacy-metrics';
 import agentKeyCompromiseAdminRoutes from './routes/admin/agent-key-compromise';
+import payoutChangeCoolingOffAdminRoutes from './routes/admin/payout-change-cooling-off';
 import metricsRoutes from './routes/metrics';
 import analyticsV3Routes from './routes/analytics-v3';
 import v3GatewayRoutes from './routes/v3/gateway';
@@ -328,6 +330,7 @@ app.use('/api/admin/deletions', adminDeletionsRoutes);
 app.use('/api/admin/agent-wallets', createAdminLimiter(), agentWalletsRoutes);
 app.use('/api/admin', privacyMetricsAdminRoutes);
 app.use('/api/admin/agent-keys', createAdminLimiter(), agentKeyCompromiseAdminRoutes);
+app.use('/api/admin/payout-changes', createAdminLimiter(), payoutChangeCoolingOffAdminRoutes);
 
 
 app.get('/api/admin/metrics/subscriptions', createAdminLimiter(), adminAuth, async (req, res) => {
@@ -696,6 +699,7 @@ const server = app.listen(PORT, async () => {
   startStealthScanJob();
   startChannelMonitorJob();
   startUsageRetentionJob();
+  startProviderUsageEventsJob();
   startChannelSettlementJob();
   startSettlementReconciliationJob();
   startSettlementSignerBalanceJob();
