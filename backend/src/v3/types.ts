@@ -309,6 +309,18 @@ export class PaidCallRequestError extends Error {
   }
 }
 
+/**
+ * The named provider does not exist. Extends `PaidCallRequestError` so the
+ * paid-call path still classifies it as `GATEWAY_BAD_REQUEST`, while provider
+ * routes can map it to a stable 404 `PROVIDER_NOT_FOUND`.
+ */
+export class ProviderNotFoundError extends PaidCallRequestError {
+  constructor() {
+    super('provider not found');
+    this.name = 'ProviderNotFoundError';
+  }
+}
+
 export interface PaidReceiptPayload {
   receiptId: string;
   requestHash: string;

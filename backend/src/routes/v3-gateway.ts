@@ -14,6 +14,7 @@ import { DegradedAdmissionController } from '../../../packages/metering/src/degr
 import { FileDegradedUsageLog } from '../../../packages/metering/src/degraded-log';
 import { RateLimiter } from '../../../packages/metering/src/rate-limit';
 import { sendGatewayError } from '../errors/gateway-error-response';
+import { sendProviderError } from '../errors/provider-error-response';
 import { authenticateProvider } from '../middleware/provider-auth';
 import type { ProviderAuthenticatedRequest } from '../middleware/provider-auth';
 import { getRequestId } from '../middleware/requestContext';
@@ -489,7 +490,7 @@ router.get('/providers/:providerId', requireProviderAuth, (req: Request, res: Re
   try {
     return res.json({ data: toProviderView(service.readProvider(routeParam(req.params.providerId))) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -652,7 +653,7 @@ router.get('/providers/:providerId/routes', requireProviderAuth, (req: Request, 
   try {
     return res.json({ data: service.listRoutes(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -673,7 +674,7 @@ router.get('/providers/:providerId/rate-cards', requireProviderAuth, (req: Reque
   try {
     return res.json({ data: service.listRateCards(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -773,7 +774,7 @@ router.get('/providers/:providerId/settlements', requireProviderAuth, (req: Requ
   try {
     return res.json({ data: service.listSettlements(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -781,7 +782,7 @@ router.get('/providers/:providerId/revenue', requireProviderAuth, (req: Request,
   try {
     return res.json({ data: service.revenue(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 

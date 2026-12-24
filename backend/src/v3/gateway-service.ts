@@ -27,6 +27,7 @@ import {
   MeterInsufficientFundsError,
   MeterRateLimitedError,
   PaidCallRequestError,
+  ProviderNotFoundError,
   PaidReceipt,
   PendingPayoutChange,
   ProviderRegistration,
@@ -745,7 +746,7 @@ export class V3GatewayService {
   private getProviderOrThrow(providerId: string): ProviderRegistration {
     const provider = this.providers.getProvider(providerId);
     if (!provider) {
-      throw new PaidCallRequestError('provider not found');
+      throw new ProviderNotFoundError();
     }
     return provider;
   }
