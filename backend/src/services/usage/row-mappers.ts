@@ -145,6 +145,8 @@ export interface DegradedUsageDbRow {
   replay_attempts?: unknown;
   last_error?: unknown;
   meter_applied_at?: unknown;
+  /** Added by migration 20261124000000_degraded_usage_log_instance_id.sql (Issue #1964). */
+  instance_id?: unknown;
 }
 
 export function toDegradedUsageRow(row: DegradedUsageDbRow): DegradedUsageLogRow {
@@ -163,6 +165,7 @@ export function toDegradedUsageRow(row: DegradedUsageDbRow): DegradedUsageLogRow
     replayAttempts: num(row.replay_attempts),
     lastError: str(row.last_error),
     meterAppliedAt: str(row.meter_applied_at),
+    instanceId: str(row.instance_id),
   };
 }
 

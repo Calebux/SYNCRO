@@ -11,8 +11,9 @@ import { counterStoreHealth } from '../v3/counter-store-health';
 import { createDegradedAlertHandler } from '../v3/degraded-alerts';
 import { InMemoryMeter } from '../../../packages/metering/src/meter';
 import { DegradedAdmissionController } from '../../../packages/metering/src/degraded-admission';
-import { FileDegradedUsageLog } from '../../../packages/metering/src/degraded-log';
+import { FileDegradedUsageLog, type DegradedUsageStore } from '../../../packages/metering/src/degraded-log';
 import { RateLimiter } from '../../../packages/metering/src/rate-limit';
+import { RedisRateLimiter } from '../../../packages/metering/src/redis-rate-limit';
 import { sendGatewayError } from '../errors/gateway-error-response';
 import { sendProviderError } from '../errors/provider-error-response';
 import { authenticateProvider } from '../middleware/provider-auth';
@@ -417,14 +418,38 @@ const upstreamCaller: UpstreamCaller = {
 };
 
 /**
- * Everything served unbilled while the counter store was down lands here
- * (#1444). The path is configurable because reconciliation runs from wherever
- * the gateway runs; the default keeps it next to the other local state.
+ * Degraded usage log (Issue #1964).
+ *
+ * Default: PostgresDegradedUsageLog — writes to the shared `degraded_usage_log`
+ * Postgres table so records from every instance are visible to reconciliation
+ * and survive redeployment. The table already exists (migration
+ * 20261005000000_usage_reconciliation.sql).
+ *
+ * File fallback: set METER_DEGRADED_LOG_BACKEND=file (and
+ * METER_DEGRADED_LOG_PATH to a mounted volume path in production). Only safe
+ * on single-instance deployments with persistent storage. Production boot
+ * fails fast when this is chosen with the default under-process.cwd() path
+ * (see validateEnv in config/env.ts).
+ *
+ * Every record is tagged with INSTANCE_ID so reconciliation can confirm it
+ * has seen records from every live instance during an outage.
  */
-const degradedUsageLog = new FileDegradedUsageLog(
-  process.env.METER_DEGRADED_LOG_PATH ??
-    join(process.cwd(), 'data', 'metering', 'degraded-usage.jsonl'),
-);
+function buildDegradedUsageLog(): DegradedUsageStore & { filePath?: string } {
+  const backend = process.env.METER_DEGRADED_LOG_BACKEND ?? 'postgres';
+
+  if (backend === 'file') {
+    const path =
+      process.env.METER_DEGRADED_LOG_PATH ??
+      join(process.cwd(), 'data', 'metering', 'degraded-usage.jsonl');
+    logger.info('[gateway] Using file-backed degraded usage log', { path });
+    return new FileDegradedUsageLog(path);
+  }
+
+  logger.info('[gateway] Using Postgres-backed degraded usage log');
+  return new PostgresDegradedUsageLog(supabase);
+}
+
+const degradedUsageLog = buildDegradedUsageLog();
 
 /**
  * Counter-store outage admission (#1444). The policy is per provider — cheap
@@ -438,11 +463,45 @@ const degradedAdmission = new DegradedAdmissionController({
 });
 
 /**
- * Per-agent x route burst rate limiting (#1447). The service installs each
- * route's effective policy (route override ?? provider default) the moment a
- * provider registers or revises a route, so nothing is ever served unlimited.
+ * Per-agent × route burst rate limiting (#1447 / #1963).
+ *
+ * When `REDIS_RATE_LIMIT_URL` is set the limiter uses Redis so all gateway
+ * instances share one bucket per agent × route — a single-process `RateLimiter`
+ * would let N instances each hand out the full burst. The env-var is optional:
+ * single-process deployments and tests that don't set it fall back to the
+ * in-memory implementation automatically.
+ *
+ * Redis-down behaviour: `RedisRateLimiter` fails open with a small per-instance
+ * local bucket (default 5 tokens) and logs one warning per outage episode via
+ * `WARN [rate-limiter] Redis unreachable — falling back to local bucket`.
+ * See packages/metering/src/redis-rate-limit.ts for the full policy rationale.
  */
-const rateLimiter = new RateLimiter();
+function buildRateLimiter(): RateLimiter | RedisRateLimiter {
+  const redisUrl = process.env.REDIS_RATE_LIMIT_URL;
+  if (!redisUrl) return new RateLimiter();
+
+  // Lazy-require node-redis so the import does not fail in environments where
+  // the package is not installed (e.g. the Jest backend suite which mocks it).
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { createClient } = require('redis') as typeof import('redis');
+  const client = createClient({ url: redisUrl });
+  // Fire-and-forget connect; the limiter falls back to local buckets until
+  // Redis is ready, so a startup race does not block request handling.
+  client.connect().catch((err: unknown) => {
+    console.warn('[rate-limiter] Redis connect failed', err);
+  });
+
+  return new RedisRateLimiter({
+    redis: client as any,
+    keyPrefix: process.env.REDIS_RATE_LIMIT_PREFIX ?? 'rl:v1',
+    localFallbackBurst: Number(process.env.RATE_LIMIT_FALLBACK_BURST ?? '5'),
+    onFallback: (err) => {
+      console.warn('[rate-limiter] Redis unreachable — falling back to local bucket', err);
+    },
+  });
+}
+
+const rateLimiter = buildRateLimiter();
 const meter = new InMemoryMeter();
 
 const service = new V3GatewayService(

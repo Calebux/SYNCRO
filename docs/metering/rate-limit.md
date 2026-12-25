@@ -107,7 +107,46 @@ wired in production, because "unlimited" is not a default we ship.
 | `backend/src/v3/types.ts` | `MeterRateLimitedError` (429) and `MeterInsufficientFundsError` (402). |
 | `backend/src/routes/v3-gateway.ts` | Schemas, composition root, runtime re-policy endpoint. |
 
-Tests: `packages/metering/src/rate-limit.test.ts` (burst, steady-state refill,
-retry-after math, per-agent/route isolation, rewind safety, normalization) and
-`backend/tests/v3-rate-limit.test.ts` (429 vs 402 distinction, Retry-After,
-runtime re-policy, per-route override standing).
+## 7. Multi-instance deployments and Redis (Issue #1963)
+
+The in-process `RateLimiter` stores bucket state in memory. Behind a load
+balancer each instance has its own buckets, so N instances admit up to N×
+the configured burst. Buckets also reset on deploy.
+
+`RedisRateLimiter` fixes this by storing bucket state in Redis under a key
+shared by all instances (`${keyPrefix}:${route}:${agentId}`). Every
+`consume()` runs an atomic Lua script that reads, refills, and writes the
+token count in a single `EVAL` — no compare-and-swap, no `MULTI/EXEC`.
+
+Enable it by setting `REDIS_RATE_LIMIT_URL`:
+
+```bash
+REDIS_RATE_LIMIT_URL=redis://cache.internal:6379
+# Optional: isolate environments on a shared Redis cluster
+REDIS_RATE_LIMIT_PREFIX=rl:v1
+# Optional: local fallback burst when Redis is unreachable (default 5)
+RATE_LIMIT_FALLBACK_BURST=5
+```
+
+If `REDIS_RATE_LIMIT_URL` is unset, the gateway falls back to the
+in-memory `RateLimiter` automatically.
+
+### Redis-down behaviour
+
+When Redis is unreachable `RedisRateLimiter` fails **open** with a small
+per-instance local bucket of `localFallbackBurst` tokens (default 5). Rate
+limiting is a quality-of-service guard, not a billing fence — over-admitting a
+handful of requests during a Redis outage is preferable to blocking legitimate
+traffic while billing continues via the meter (which has its own degraded-mode
+handling, Issue #1444). The gateway logs one warning per outage episode:
+`WARN [rate-limiter] Redis unreachable — falling back to local bucket`.
+
+| Condition | Behaviour |
+|---|---|
+| Redis healthy | Shared bucket enforced globally across all instances. |
+| Redis unreachable | Per-instance fallback bucket of `localFallbackBurst` tokens. Admit at most N × fallback across N instances during the outage. |
+| Redis recovers | Shared bucket resumes; fallback flag cleared on the next successful `EVAL`. |
+
+Tests: `packages/metering/src/redis-rate-limit.test.ts` covers shared-bucket
+semantics, Redis-down fail-open, per-instance fallback cap, `onFallback` fired
+once per episode, and recovery.

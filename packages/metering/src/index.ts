@@ -101,9 +101,18 @@ export {
   DEFAULT_RATE_LIMIT_POLICY,
   normalizeRateLimitPolicy,
   validateRateLimitPolicy,
+  type RateLimiterLike,
   type RateLimitPolicy,
   type RateLimitDecision,
 } from './rate-limit';
+
+// Redis-backed rate limiter for multi-instance deployments (Issue #1963)
+export {
+  RedisRateLimiter,
+  RATE_LIMIT_LUA,
+  type RateLimitRedisClient,
+  type RedisRateLimiterOptions,
+} from './redis-rate-limit';
 
 // Window / aggregation primitives
 export {

@@ -84,6 +84,8 @@ export interface DegradedUsageLogRow {
   replayAttempts: number;
   lastError: string | null;
   meterAppliedAt: string | null;
+  /** Gateway instance that wrote this record (Issue #1964). Null for pre-migration rows. */
+  instanceId: string | null;
 }
 
 // ─── Orphan classification ────────────────────────────────────────────────────
