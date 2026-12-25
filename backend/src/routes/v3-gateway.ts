@@ -384,8 +384,20 @@ const upstreamCaller: UpstreamCaller = {
     if (!runtimeFetch) {
       throw new Error('fetch is not available in this runtime');
     }
-    const target = new URL(path, upstreamBaseUrl).toString();
-    const response = await runtimeFetch(target, {
+    const base = new URL(upstreamBaseUrl);
+    const target = new URL(path, upstreamBaseUrl);
+
+    // Origin guard (#1950): the assembled target must stay on the provider's
+    // registered host. A protocol-relative or absolute path that slipped
+    // through validation would silently point elsewhere — this is the last
+    // line of defence.
+    if (target.origin !== base.origin) {
+      throw new Error(
+        `upstream target origin ${target.origin} does not match registered origin ${base.origin}`,
+      );
+    }
+
+    const response = await runtimeFetch(target.toString(), {
       method: method.toUpperCase(),
       headers: { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),

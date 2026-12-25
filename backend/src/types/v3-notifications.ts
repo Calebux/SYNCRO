@@ -8,7 +8,8 @@ export type V3NotificationEventType =
   | 'reconciliation_delta_outside_tolerance'
   | 'payout_change_requested'
   | 'payout_change_applied'
-  | 'payout_change_cancelled';
+  | 'payout_change_cancelled'
+  | 'route_usage_capped';
 
 export type AudienceClassification = 'principal' | 'operator';
 
@@ -82,6 +83,12 @@ export const V3_EVENT_CLASSIFICATIONS: Record<V3NotificationEventType, V3EventCl
     severity: 'info',
     description: 'A pending payout address change has been cancelled. Settlements continue to the old address.',
   },
+  route_usage_capped: {
+    eventType: 'route_usage_capped',
+    audience: 'operator',
+    severity: 'warning',
+    description: 'An upstream response reported more usage than the route\'s maxBillableUnits cap. The call was not charged. Raise maxBillableUnits on the route to serve these requests.',
+  },
 };
 
 export type V3NotificationPreferences = Record<V3NotificationEventType, {
@@ -100,6 +107,7 @@ export const DEFAULT_V3_PRINCIPAL_PREFERENCES: V3NotificationPreferences = {
   payout_change_requested: { enabled: true, channels: ['push', 'telegram'] },
   payout_change_applied: { enabled: true, channels: ['push', 'telegram'] },
   payout_change_cancelled: { enabled: true, channels: ['push', 'telegram'] },
+  route_usage_capped: { enabled: false, channels: [] },
 };
 
 export const DEFAULT_V3_OPERATOR_PREFERENCES: V3NotificationPreferences = {
@@ -113,6 +121,7 @@ export const DEFAULT_V3_OPERATOR_PREFERENCES: V3NotificationPreferences = {
   payout_change_requested: { enabled: true, channels: ['slack'] },
   payout_change_applied: { enabled: true, channels: ['slack'] },
   payout_change_cancelled: { enabled: true, channels: ['slack'] },
+  route_usage_capped: { enabled: true, channels: ['slack'] },
 };
 
 export interface CapThresholdWarningPayload {
@@ -208,6 +217,21 @@ export interface PayoutChangeCancelledPayload {
   cancelledAt: string;
 }
 
+
+/**
+ * Fired when an upstream response reports more usage than the route's
+ * maxBillableUnits cap (#1956). The call was not charged - the reservation
+ * was released - so the provider should raise maxBillableUnits on the route.
+ */
+export interface RouteUsageCappedPayload {
+  providerId: string;
+  routeId: string;
+  scopeKey: string;
+  measuredUnits: number;
+  maxBillableUnits: number;
+  agentId: string;
+  detectedAt: string;
+}
 export type V3EventPayload =
   | CapThresholdWarningPayload
   | ChannelNearingExhaustionPayload
@@ -217,7 +241,8 @@ export type V3EventPayload =
   | ReconciliationDeltaPayload
   | PayoutChangeRequestedPayload
   | PayoutChangeAppliedPayload
-  | PayoutChangeCancelledPayload;
+  | PayoutChangeCancelledPayload
+  | RouteUsageCappedPayload;
 
 export interface V3NotificationDispatchInput {
   eventType: V3NotificationEventType;

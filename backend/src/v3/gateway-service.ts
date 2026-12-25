@@ -7,6 +7,7 @@ import {
   InMemoryProviderStore,
   IssuedProviderCredential,
   assertNetworkForMode,
+  validatePaidCallPath,
   RecordSettlementInput,
   RegisterProviderInput,
   RegisterRouteInput,
@@ -575,7 +576,17 @@ export class V3GatewayService {
     // mainnet traffic refused); production requires the mainnet runtime.
     assertNetworkForMode(provider.mode, process.env.STELLAR_NETWORK);
 
-    const route = this.providers.findRoute(input.providerId, input.method, input.path);
+    // Path security (#1950): validate before route matching or upstream call.
+    // validatePaidCallPath throws a plain Error on any violation; map it to
+    // PaidCallRequestError (400) so the taxonomy code is correct.
+    let safePath: string;
+    try {
+      safePath = validatePaidCallPath(input.path);
+    } catch {
+      throw new PaidCallRequestError('invalid paid-call path');
+    }
+
+    const route = this.providers.findRoute(input.providerId, input.method, safePath);
     if (!route) {
       throw new PaidCallRequestError('route not registered for provider');
     }
@@ -655,7 +666,7 @@ export class V3GatewayService {
       upstream = await this.upstream.call({
         upstreamBaseUrl: provider.upstreamBaseUrl,
         method: input.method,
-        path: input.path,
+        path: safePath,
         body: input.body,
       });
     } catch (err) {
@@ -711,7 +722,7 @@ export class V3GatewayService {
       channelId: input.channelId,
       stateNonce: input.stateNonce,
       requestMethod: input.method,
-      requestPath: input.path,
+      requestPath: safePath,
       requestQuery: input.query,
     });
 

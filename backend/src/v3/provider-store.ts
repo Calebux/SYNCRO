@@ -948,6 +948,74 @@ export class InMemoryProviderStore {
 }
 
 /**
+ * Validate and normalise an agent-supplied paid-call path (#1950).
+ *
+ * Rules enforced:
+ *  1. Must start with exactly one `/` — rejects absolute URLs (`https://…`),
+ *     protocol-relative URLs (`//attacker.example/x`), empty strings, and
+ *     bare paths without a leading slash.
+ *  2. Must not contain `..` path traversal segments, including their
+ *     percent-encoded forms (`%2e%2e`, `%2E%2E`, mixed case, etc.).
+ *  3. The path is normalised with `URL.pathname` (removes redundant `.` and
+ *     encoded characters) before the caller uses it.
+ *
+ * Returns the normalised path string on success. Throws a
+ * `PaidCallRequestError` (400) on any violation so the caller never touches
+ * the upstream with a path the provider did not register.
+ *
+ * @throws {Error} with message 'invalid paid-call path' on any violation.
+ */
+export function validatePaidCallPath(path: string): string {
+  // ── Rule 1: must start with exactly one '/' ──────────────────────────
+  // This rejects:
+  //   - absolute URLs     ("https://evil.example/x")
+  //   - protocol-relative ("//evil.example/x")
+  //   - bare words        ("evil")
+  //   - empty strings     ("")
+  if (typeof path !== 'string' || !/^\/[^/]/.test(path) && path !== '/') {
+    // Allow exactly "/" on its own, or "/something" that does not start with "//"
+    // The regex above already covers both — but spell it out clearly:
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
+      throw new Error('invalid paid-call path');
+    }
+  }
+
+  // ── Rule 2: reject '..' traversal (raw and percent-encoded) ──────────
+  // Decode percent-encoding once, then check for dot-dot segments.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    throw new Error('invalid paid-call path');
+  }
+  // Check for '..' as a path segment in either the raw or decoded string.
+  const hasDotDot = (s: string) => /(^|\/)\.\.($|\/)/.test(s);
+  if (hasDotDot(path) || hasDotDot(decoded)) {
+    throw new Error('invalid paid-call path');
+  }
+
+  // ── Normalise ─────────────────────────────────────────────────────────
+  // Using URL.pathname normalises redundant '/./' segments, percent-encoding
+  // oddities, etc. We use a fixed dummy base so only the path is parsed.
+  let normalised: string;
+  try {
+    normalised = new URL(path, 'http://x').pathname;
+  } catch {
+    throw new Error('invalid paid-call path');
+  }
+
+  // After normalisation, re-apply rule 1 and rule 2 on the result.
+  if (!normalised.startsWith('/') || normalised.startsWith('//')) {
+    throw new Error('invalid paid-call path');
+  }
+  if (hasDotDot(normalised)) {
+    throw new Error('invalid paid-call path');
+  }
+
+  return normalised;
+}
+
+/**
  * Sandbox rule (#1699): staging providers are testnet-only with separate
  * keys and data; they must never serve mainnet traffic. Production
  * providers require the mainnet runtime.
