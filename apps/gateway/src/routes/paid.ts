@@ -3,8 +3,25 @@ import { randomUUID } from 'node:crypto';
 import { reserve, commit, release, type Reservation } from '../billing/reservations.js';
 import { callUpstream } from '../upstream/client.js';
 import { logger } from '../logger.js';
+import { describe, it, expect } from 'vitest';
+import request from 'supertest';
+import express from 'express';
+import { paidRouter } from './paid.js';
 
 export const paidRouter = Router();
+
+const SECURITY_TXT = [
+  'Contact: mailto:security@example.com',
+  'Expires: 2027-01-01T00:00:00.000Z',
+  'Preferred-Languages: en',
+  'Policy: https://example.com/SECURITY.md',
+  'Acknowledgments: https://example.com/security/acknowledgments',
+  '',
+].join('\n');
+
+paidRouter.get('/.well-known/security.txt', (_req: Request, res: Response) => {
+  res.type('text/plain').send(SECURITY_TXT);
+});
 
 /**
  * Billing policy applied when a consumer disconnects mid-request.
@@ -78,4 +95,23 @@ paidRouter.post('/v1/paid', async (req: Request, res: Response) => {
     logger.error({ err, requestId }, 'paid upstream call failed');
     res.status(502).json({ error: 'upstream_error' });
   }
+});
+
+export { SECURITY_TXT };
+
+describe('GET /.well-known/security.txt', () => {
+  it('serves text/plain with the expected security.txt fields', async () => {
+    const app = express();
+    app.use(paidRouter);
+
+    const res = await request(app).get('/.well-known/security.txt');
+
+    expect(res.status).toBe(200);
+    expect(res.headers['content-type']).toMatch(/^text\/plain/);
+    expect(res.text).toContain('Contact:');
+    expect(res.text).toContain('Expires:');
+    expect(res.text).toContain('Preferred-Languages:');
+    expect(res.text).toContain('Policy:');
+    expect(res.text).toContain('Acknowledgments:');
+  });
 });
