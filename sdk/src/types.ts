@@ -58,3 +58,34 @@ export interface PaidReceiptPayload {
 export interface PaidReceipt extends PaidReceiptPayload {
   signature: string;
 }
+
+/**
+ * Options accepted by the paid-request adapters (axios, ky, undici).
+ * Wraps the options accepted by `createPaidFetch` and adds an optional
+ * receipt header name (defaults to the SDK's standard receipt header).
+ */
+export interface PaidRequestAdapterOptions {
+  /** Base URL used to resolve relative request URLs */
+  baseUrl?: string;
+  /** Fetch implementation to use under the hood (defaults to global fetch) */
+  fetch?: typeof fetch;
+  /** Optional logger for adapter diagnostics */
+  logger?: Logger;
+  /** Retry configuration for paid requests */
+  retry?: RetryOptions;
+  /** Header name used to carry the receipt (defaults to the SDK receipt header) */
+  receiptHeader?: string;
+  /** Any additional options forwarded to `createPaidFetch` */
+  [key: string]: unknown;
+}
+
+/**
+ * Typed metadata attached to responses produced by the paid-request adapters.
+ * Carries the decoded receipt and the raw receipt header value.
+ */
+export interface PaidResponseMetadata {
+  /** Decoded paid receipt, when the response included one */
+  receipt?: PaidReceipt;
+  /** Raw receipt header value as returned by the server */
+  receiptHeader?: string;
+}

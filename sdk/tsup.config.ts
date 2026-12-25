@@ -5,6 +5,7 @@ export default defineConfig({
     index: 'src/index.ts',
     'v3/index': 'src/v3/index.ts',
     'v3/receipt-browser': 'src/v3/receipt-browser.ts',
+    'paid-adapters': 'src/paid-adapters.ts',
     types: 'src/types.ts',
     errors: 'src/errors.ts',
     webhooks: 'src/webhooks.ts',
@@ -25,5 +26,5 @@ export default defineConfig({
   platform: 'neutral',
   tsconfig: 'tsconfig.build.json',
   cjsInterop: true,
-  external: [/^@syncro\/shared/, 'axios', 'events'],
+  external: [/^@syncro\/shared/, 'axios', 'ky', 'undici', 'events'],
 });
