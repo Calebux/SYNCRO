@@ -471,32 +471,67 @@ export class V3GatewayService {
     return result;
   }
 
-  createPayoutChallenge(providerId: string): { challenge: string } {
+  createPayoutChallenge(providerId: string): {
+    id: string;
+    challenge: string;
+    expiresAt: string;
+  } {
     const provider = this.getProviderOrThrow(providerId);
-    const challenge = `syncro-payout:${provider.providerId}:${randomUUID()}`;
-    provider.payoutChallenge = challenge;
+    const now = Date.now();
+    provider.payoutChallenges = provider.payoutChallenges.filter(
+      (item) => Date.parse(item.expiresAt) > now,
+    );
+
+    const challenge = {
+      id: randomUUID(),
+      challenge: `syncro-payout:${provider.providerId}:${randomUUID()}`,
+      expiresAt: new Date(now + 10 * 60 * 1000).toISOString(),
+    };
+
+    // Keep a small bounded set of outstanding challenges per provider.
+    provider.payoutChallenges.push(challenge);
+    if (provider.payoutChallenges.length > 5) {
+      provider.payoutChallenges.shift();
+    }
+
     this.providers.saveProvider(provider);
-    return { challenge };
+    return challenge;
   }
 
   verifyPayoutChallenge(providerId: string, signatureBase64: string): ProviderRegistration {
     const provider = this.getProviderOrThrow(providerId);
-    if (!provider.payoutChallenge) {
+    if (provider.payoutChallenges.length === 0) {
       throw new Error('payout challenge not created');
     }
 
+    const now = Date.now();
+    const activeChallenges = provider.payoutChallenges.filter(
+      (item) => Date.parse(item.expiresAt) > now,
+    );
+    const hadExpiredChallenge = activeChallenges.length !== provider.payoutChallenges.length;
+
+    if (activeChallenges.length === 0) {
+      provider.payoutChallenges = [];
+      this.providers.saveProvider(provider);
+      throw new Error(hadExpiredChallenge ? 'payout challenge expired' : 'payout challenge not created');
+    }
+
     const signature = Buffer.from(signatureBase64, 'base64');
-    const verified = Keypair.fromPublicKey(provider.payoutAddress).verify(
-      Buffer.from(provider.payoutChallenge),
-      signature,
+    const keypair = Keypair.fromPublicKey(provider.payoutAddress);
+    const matchingChallenge = activeChallenges.find((item) =>
+      keypair.verify(Buffer.from(item.challenge), signature),
     );
 
-    if (!verified) {
+    if (!matchingChallenge) {
+      provider.payoutChallenges = activeChallenges;
+      if (hadExpiredChallenge) this.providers.saveProvider(provider);
       throw new Error('invalid payout signature');
     }
 
+    provider.payoutChallenges = activeChallenges.filter(
+      (item) => item.id !== matchingChallenge.id,
+    );
     provider.payoutVerified = true;
-    provider.payoutChallenge = null;
     this.providers.saveProvider(provider);
     return provider;
   }

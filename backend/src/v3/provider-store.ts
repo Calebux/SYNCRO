@@ -256,7 +256,7 @@ export class InMemoryProviderStore {
       agreementTerms: input.agreementTerms,
       mode: input.mode,
       payoutVerified: false,
-      payoutChallenge: null,
+      payoutChallenges: [],
       degradedMode: normalizeDegradedMode(input.degradedMode),
       rateLimit: normalizeRateLimitPolicy(input.rateLimit),
       createdAt,
@@ -361,7 +361,7 @@ export class InMemoryProviderStore {
     }
     provider.payoutAddress = nextAddress;
     provider.payoutVerified = false;
-    provider.payoutChallenge = null;
+    provider.payoutChallenges = [];
     this.saveProvider(provider);
     return provider;
   }
@@ -563,7 +563,7 @@ export class InMemoryProviderStore {
     this.pendingPayoutChanges.set(input.changeId, change);
     provider.payoutAddress = change.newAddress;
     provider.payoutVerified = false;
-    provider.payoutChallenge = null;
+    provider.payoutChallenges = [];
     this.saveProvider(provider);
     return provider;
   }

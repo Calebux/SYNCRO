@@ -36,7 +36,7 @@ export interface ProviderRegistration {
   agreementTerms: string;
   mode: ProviderMode;
   payoutVerified: boolean;
-  payoutChallenge: string | null;
+  payoutChallenges: PayoutChallenge[];
   /** Per-provider degraded-mode policy; platform default until overridden. */
   degradedMode: DegradedModePolicy;
   /**
@@ -53,6 +53,12 @@ export interface ProviderRegistration {
   secretCredentials: ProviderSecretCredential[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface PayoutChallenge {
+  id: string;
+  challenge: string;
+  expiresAt: string;
 }
 
 /**
@@ -82,7 +88,7 @@ export function toProviderView(provider: ProviderRegistration): ProviderView {
     agreementTerms: provider.agreementTerms,
     mode: provider.mode,
     payoutVerified: provider.payoutVerified,
-    payoutChallenge: provider.payoutChallenge,
+    payoutChallenges: provider.payoutChallenges,
     degradedMode: provider.degradedMode,
     rateLimit: provider.rateLimit,
     createdAt: provider.createdAt,
