@@ -237,6 +237,10 @@ export interface CommitOutcome {
   reason: DegradedUsageReason | null;
 }
 
+export interface ExtendOutcome {
+  reservationId: string;
+  extended: boolean;
+}
 export interface ReleaseOutcome {
   reservationId: string;
   released: boolean;
