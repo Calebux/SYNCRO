@@ -11,6 +11,7 @@ export interface SyncroReceipt {
   signature?: string;
   status: 'settled' | 'metered' | 'free';
   nonce?: string;
+  rateCardHash?: string;
 }
 
 export type FailureMode = 'serve-free' | 'reject';
@@ -49,6 +50,7 @@ export interface MeteredOptions<Req extends MeteredRequest = MeteredRequest, Res
   receiptHeaderName?: string;
   verifyProof?: (proof: string | undefined, cost: RoutePricingRule, req: Req) => Promise<boolean> | boolean;
   meterCall?: (receipt: SyncroReceipt, req: Req) => Promise<void> | void;
+  rateCardHash?: string;
 }
 
 function headerValue(value: string | string[] | undefined): string | undefined {
@@ -184,6 +186,7 @@ export function metered<
         amount: costRule.price,
         currency: costRule.currency || routePricing.currency,
         ...(proof === undefined ? {} : { payer: proof }),
+        ...(options.rateCardHash === undefined ? {} : { rateCardHash: options.rateCardHash }),
         status: 'settled',
       };
 
