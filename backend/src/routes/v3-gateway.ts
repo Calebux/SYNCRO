@@ -11,9 +11,11 @@ import { counterStoreHealth } from '../v3/counter-store-health';
 import { createDegradedAlertHandler } from '../v3/degraded-alerts';
 import { InMemoryMeter } from '../../../packages/metering/src/meter';
 import { DegradedAdmissionController } from '../../../packages/metering/src/degraded-admission';
-import { FileDegradedUsageLog } from '../../../packages/metering/src/degraded-log';
+import { FileDegradedUsageLog, type DegradedUsageStore } from '../../../packages/metering/src/degraded-log';
 import { RateLimiter } from '../../../packages/metering/src/rate-limit';
+import { RedisRateLimiter } from '../../../packages/metering/src/redis-rate-limit';
 import { sendGatewayError } from '../errors/gateway-error-response';
+import { sendProviderError } from '../errors/provider-error-response';
 import { authenticateProvider } from '../middleware/provider-auth';
 import type { ProviderAuthenticatedRequest } from '../middleware/provider-auth';
 import { getRequestId } from '../middleware/requestContext';
@@ -211,6 +213,14 @@ const payoutAddressSchema = z.object({
   challengeId: z.string().uuid().optional(),
 });
 
+const payoutChangeChallengeSchema = z.object({
+  newAddress: z.string().min(1),
+});
+
+const payoutChangeVerifySchema = z.object({
+  signature: z.string().min(1),
+});
+
 const payoutChangeSchema = z.object({
   newAddress: z.string().min(1),
   challengeId: z.string().uuid(),
@@ -368,18 +378,27 @@ const rateLimitPolicySchema = z
 
 const registryReader = new InMemoryAgentRegistryReader();
 const providerStore = new InMemoryProviderStore();
-const scopeEnforcer = new ScopeEnforcer(registryReader, {
-  cacheTtlMs: 5_000,
-  cacheSoftTtlMs: 2_500,
-});
+const scopeEnforcer = new ScopeEnforcer(registryReader);
 const upstreamCaller: UpstreamCaller = {
   async call({ upstreamBaseUrl, method, path, body }) {
     const runtimeFetch = (globalThis as unknown as { fetch?: (...args: any[]) => Promise<any> }).fetch;
     if (!runtimeFetch) {
       throw new Error('fetch is not available in this runtime');
     }
-    const target = new URL(path, upstreamBaseUrl).toString();
-    const response = await runtimeFetch(target, {
+    const base = new URL(upstreamBaseUrl);
+    const target = new URL(path, upstreamBaseUrl);
+
+    // Origin guard (#1950): the assembled target must stay on the provider's
+    // registered host. A protocol-relative or absolute path that slipped
+    // through validation would silently point elsewhere — this is the last
+    // line of defence.
+    if (target.origin !== base.origin) {
+      throw new Error(
+        `upstream target origin ${target.origin} does not match registered origin ${base.origin}`,
+      );
+    }
+
+    const response = await runtimeFetch(target.toString(), {
       method: method.toUpperCase(),
       headers: { 'content-type': 'application/json' },
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -421,14 +440,38 @@ const upstreamCaller: UpstreamCaller = {
 };
 
 /**
- * Everything served unbilled while the counter store was down lands here
- * (#1444). The path is configurable because reconciliation runs from wherever
- * the gateway runs; the default keeps it next to the other local state.
+ * Degraded usage log (Issue #1964).
+ *
+ * Default: PostgresDegradedUsageLog — writes to the shared `degraded_usage_log`
+ * Postgres table so records from every instance are visible to reconciliation
+ * and survive redeployment. The table already exists (migration
+ * 20261005000000_usage_reconciliation.sql).
+ *
+ * File fallback: set METER_DEGRADED_LOG_BACKEND=file (and
+ * METER_DEGRADED_LOG_PATH to a mounted volume path in production). Only safe
+ * on single-instance deployments with persistent storage. Production boot
+ * fails fast when this is chosen with the default under-process.cwd() path
+ * (see validateEnv in config/env.ts).
+ *
+ * Every record is tagged with INSTANCE_ID so reconciliation can confirm it
+ * has seen records from every live instance during an outage.
  */
-const degradedUsageLog = new FileDegradedUsageLog(
-  process.env.METER_DEGRADED_LOG_PATH ??
-    join(process.cwd(), 'data', 'metering', 'degraded-usage.jsonl'),
-);
+function buildDegradedUsageLog(): DegradedUsageStore & { filePath?: string } {
+  const backend = process.env.METER_DEGRADED_LOG_BACKEND ?? 'postgres';
+
+  if (backend === 'file') {
+    const path =
+      process.env.METER_DEGRADED_LOG_PATH ??
+      join(process.cwd(), 'data', 'metering', 'degraded-usage.jsonl');
+    logger.info('[gateway] Using file-backed degraded usage log', { path });
+    return new FileDegradedUsageLog(path);
+  }
+
+  logger.info('[gateway] Using Postgres-backed degraded usage log');
+  return new PostgresDegradedUsageLog(supabase);
+}
+
+const degradedUsageLog = buildDegradedUsageLog();
 
 /**
  * Counter-store outage admission (#1444). The policy is per provider — cheap
@@ -442,11 +485,45 @@ const degradedAdmission = new DegradedAdmissionController({
 });
 
 /**
- * Per-agent x route burst rate limiting (#1447). The service installs each
- * route's effective policy (route override ?? provider default) the moment a
- * provider registers or revises a route, so nothing is ever served unlimited.
+ * Per-agent × route burst rate limiting (#1447 / #1963).
+ *
+ * When `REDIS_RATE_LIMIT_URL` is set the limiter uses Redis so all gateway
+ * instances share one bucket per agent × route — a single-process `RateLimiter`
+ * would let N instances each hand out the full burst. The env-var is optional:
+ * single-process deployments and tests that don't set it fall back to the
+ * in-memory implementation automatically.
+ *
+ * Redis-down behaviour: `RedisRateLimiter` fails open with a small per-instance
+ * local bucket (default 5 tokens) and logs one warning per outage episode via
+ * `WARN [rate-limiter] Redis unreachable — falling back to local bucket`.
+ * See packages/metering/src/redis-rate-limit.ts for the full policy rationale.
  */
-const rateLimiter = new RateLimiter();
+function buildRateLimiter(): RateLimiter | RedisRateLimiter {
+  const redisUrl = process.env.REDIS_RATE_LIMIT_URL;
+  if (!redisUrl) return new RateLimiter();
+
+  // Lazy-require node-redis so the import does not fail in environments where
+  // the package is not installed (e.g. the Jest backend suite which mocks it).
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { createClient } = require('redis') as typeof import('redis');
+  const client = createClient({ url: redisUrl });
+  // Fire-and-forget connect; the limiter falls back to local buckets until
+  // Redis is ready, so a startup race does not block request handling.
+  client.connect().catch((err: unknown) => {
+    console.warn('[rate-limiter] Redis connect failed', err);
+  });
+
+  return new RedisRateLimiter({
+    redis: client as any,
+    keyPrefix: process.env.REDIS_RATE_LIMIT_PREFIX ?? 'rl:v1',
+    localFallbackBurst: Number(process.env.RATE_LIMIT_FALLBACK_BURST ?? '5'),
+    onFallback: (err) => {
+      console.warn('[rate-limiter] Redis unreachable — falling back to local bucket', err);
+    },
+  });
+}
+
+const rateLimiter = buildRateLimiter();
 const meter = new InMemoryMeter();
 
 const service = new V3GatewayService(
@@ -478,12 +555,31 @@ router.post('/providers', async (req: Request, res: Response) => {
   } catch (error) {
     return res.status(400).json({ error: error instanceof Error ? error.message : 'invalid upstreamBaseUrl' });
   }
-  const provider = service.registerProvider(parsed.data);
+  const { provider, secret } = service.registerProvider(parsed.data);
   // The authentication secret is returned exactly once — here, at registration
-  // (#1973). Every other route returns `toProviderView(provider)`.
+  // (#1973, #1974). Only its hash is stored; every other route returns
+  // `toProviderView(provider)`, which carries no secret.
   return res.status(201).json({
-    data: { ...toProviderView(provider), providerSecret: provider.providerSecret },
+    data: { ...toProviderView(provider), providerSecret: secret },
   });
+});
+
+// ── Provider key rotation (owner only) ──────────────────────────────
+
+/**
+ * Rotate the provider's authentication key (#1974). Issues a new key and keeps
+ * the current one valid for a grace window so the provider can switch over
+ * without downtime. Like registration, the new secret is returned exactly once.
+ */
+router.post('/providers/:providerId/rotate-secret', requireProviderAuth, (req: Request, res: Response) => {
+  try {
+    const { provider, secret } = service.rotateProviderSecret(routeParam(req.params.providerId));
+    return res.status(201).json({
+      data: { ...toProviderView(provider), providerSecret: secret },
+    });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
 });
 
 // ── Provider read (owner only) ──────────────────────────────────────
@@ -492,7 +588,7 @@ router.get('/providers/:providerId', requireProviderAuth, (req: Request, res: Re
   try {
     return res.json({ data: toProviderView(service.readProvider(routeParam(req.params.providerId))) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -521,6 +617,41 @@ router.patch('/providers/:providerId/payout-address', requireProviderAuth, async
 });
 
 // ── Payout change flow (owner only) ─────────────────────────────────
+
+/**
+ * Step 1: issue a one-time challenge bound to this provider and the new
+ * address. Step 2: the new address signs it. Only then is the returned
+ * challengeId accepted by POST /payout-change, and only once.
+ */
+router.post('/providers/:providerId/payout-change-challenge', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeChallengeSchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    const challenge = service.createPayoutChangeChallenge(routeParam(req.params.providerId), parsed.data.newAddress);
+    return res.status(201).json({ data: challenge });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
+
+router.post('/providers/:providerId/payout-change-challenge/:challengeId/verify', requireProviderAuth, (req: Request, res: Response) => {
+  const parsed = payoutChangeVerifySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: parsed.error.flatten() });
+  }
+  try {
+    service.verifyPayoutChangeChallenge(
+      routeParam(req.params.providerId),
+      routeParam(req.params.challengeId),
+      parsed.data.signature,
+    );
+    return res.json({ data: { challengeId: routeParam(req.params.challengeId), verified: true } });
+  } catch (error) {
+    return sendServiceError(res, error);
+  }
+});
 
 router.post('/providers/:providerId/payout-change', requireProviderAuth, async (req: Request, res: Response) => {
   const parsed = payoutChangeSchema.safeParse(req.body);
@@ -655,7 +786,7 @@ router.get('/providers/:providerId/routes', requireProviderAuth, (req: Request, 
   try {
     return res.json({ data: service.listRoutes(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -676,7 +807,7 @@ router.get('/providers/:providerId/rate-cards', requireProviderAuth, (req: Reque
   try {
     return res.json({ data: service.listRateCards(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -776,7 +907,7 @@ router.get('/providers/:providerId/settlements', requireProviderAuth, (req: Requ
   try {
     return res.json({ data: service.listSettlements(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
@@ -784,11 +915,11 @@ router.get('/providers/:providerId/revenue', requireProviderAuth, (req: Request,
   try {
     return res.json({ data: service.revenue(routeParam(req.params.providerId)) });
   } catch (error) {
-    return sendServiceError(res, error);
+    return sendProviderError(res, error);
   }
 });
 
-// ── Challenge endpoints (public — deliberate decision, documented in route registry) ──
+// ── Challenge endpoints (provider authentication applied by router-level middleware) ──
 
 router.post('/providers/:providerId/payout-challenge', (req: Request, res: Response) => {
   try {

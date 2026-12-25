@@ -5,6 +5,24 @@ import type { PricingTier, RouteUnit } from './pricing';
 export type ProviderMode = 'staging' | 'production';
 
 /**
+ * A stored provider authentication credential (#1974).
+ *
+ * Never holds the plaintext key. `keyId` is the public, indexable prefix of the
+ * key; `secretHash` is the SHA-256 of its secret portion. A provider keeps more
+ * than one of these only while a rotation grace window is open: the superseded
+ * credential stays valid until `expiresAt`, then stops authenticating.
+ */
+export interface ProviderSecretCredential {
+  /** Public lookup id embedded in the key as its prefix. Not a secret. */
+  keyId: string;
+  /** SHA-256 hex digest of the key's secret portion. Never the plaintext. */
+  secretHash: string;
+  createdAt: string;
+  /** When this credential stops authenticating. `null` = current, active key. */
+  expiresAt: string | null;
+}
+
+/**
  * What a provider does while the meter's counter store is unavailable
  * (Issue #1444): fail open and serve unbilled, or fail closed and refuse.
  */
@@ -18,7 +36,7 @@ export interface ProviderRegistration {
   agreementTerms: string;
   mode: ProviderMode;
   payoutVerified: boolean;
-  payoutChallenge: string | null;
+  payoutChallenges: PayoutChallenge[];
   /** Per-provider degraded-mode policy; platform default until overridden. */
   degradedMode: DegradedModePolicy;
   /**
@@ -27,18 +45,28 @@ export interface ProviderRegistration {
    * overridden — nothing is exempt silently.
    */
   rateLimit: RateLimitPolicy;
-  /** Secret key used for provider authentication (bound to this provider). */
-  providerSecret: string;
+  /**
+   * Authentication credentials for this provider (#1974). Only hashed secrets
+   * are kept — never a plaintext key. Normally one active credential; a second
+   * appears transiently during a rotation grace window.
+   */
+  secretCredentials: ProviderSecretCredential[];
   createdAt: string;
   updatedAt: string;
 }
 
+export interface PayoutChallenge {
+  id: string;
+  challenge: string;
+  expiresAt: string;
+}
+
 /**
  * The only provider shape that may leave the API: a `ProviderRegistration`
- * without its authentication secret (#1973). There is no `providerSecret`
- * field, so a route can never leak it by accident.
+ * without its authentication credentials (#1973, #1974). There is no secret or
+ * secret hash on this type, so a route can never leak one by accident.
  */
-export type ProviderView = Omit<ProviderRegistration, 'providerSecret'>;
+export type ProviderView = Omit<ProviderRegistration, 'secretCredentials'>;
 
 /**
  * Strip the provider authentication secret before a provider object is
@@ -60,7 +88,7 @@ export function toProviderView(provider: ProviderRegistration): ProviderView {
     agreementTerms: provider.agreementTerms,
     mode: provider.mode,
     payoutVerified: provider.payoutVerified,
-    payoutChallenge: provider.payoutChallenge,
+    payoutChallenges: provider.payoutChallenges,
     degradedMode: provider.degradedMode,
     rateLimit: provider.rateLimit,
     createdAt: provider.createdAt,
@@ -86,6 +114,12 @@ export interface RegisteredRoute {
   scopeKey: string;
   /** Per-route rate-limit override; falls back to the provider default (#1447). */
   rateLimit?: RateLimitPolicy;
+  /**
+   * Compiled pattern matcher for this route — built once at registration so
+   * matching never rebuilds a RegExp on the hot path (#1959).  Not serialised
+   * to JSON.
+   */
+  compiledPattern: RoutePattern;
   createdAt: string;
 }
 
@@ -164,7 +198,21 @@ export type ScopeRejectionCode =
   | 'missing_scope'
   | 'grant_expired'
   | 'grant_revoked'
+  | 'grant_not_found'
   | 'registry_unavailable';
+
+/**
+ * The agent registry answered, and the agent has no grant: never registered,
+ * or revoked (revocation removes the on-chain entry). This is an auth
+ * failure, not a registry outage, so the enforcer maps it to
+ * `grant_not_found` rather than `registry_unavailable`.
+ */
+export class GrantNotFoundError extends Error {
+  constructor(readonly agentId: string) {
+    super('grant not found');
+    this.name = 'GrantNotFoundError';
+  }
+}
 
 export class ScopeRejectionError extends Error {
   readonly code: ScopeRejectionCode;
@@ -284,6 +332,18 @@ export class PaidCallRequestError extends Error {
   constructor(message: string) {
     super(message);
     this.name = 'PaidCallRequestError';
+  }
+}
+
+/**
+ * The named provider does not exist. Extends `PaidCallRequestError` so the
+ * paid-call path still classifies it as `GATEWAY_BAD_REQUEST`, while provider
+ * routes can map it to a stable 404 `PROVIDER_NOT_FOUND`.
+ */
+export class ProviderNotFoundError extends PaidCallRequestError {
+  constructor() {
+    super('provider not found');
+    this.name = 'ProviderNotFoundError';
   }
 }
 

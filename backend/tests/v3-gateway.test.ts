@@ -41,12 +41,14 @@ describe('v3 gateway routes', () => {
 
     const challengeRes = await request(app)
       .post(`/api/v3/providers/${providerId}/payout-challenge`)
+      .set('x-provider-key', providerSecret)
       .send({});
     const challenge = challengeRes.body.data.challenge as string;
 
     const signature = Buffer.from(kp.sign(Buffer.from(challenge))).toString('base64');
     await request(app)
       .post(`/api/v3/providers/${providerId}/payout-verify`)
+      .set('x-provider-key', providerSecret)
       .send({ signature })
       .expect(200);
 
@@ -411,18 +413,102 @@ describe('v3 gateway routes', () => {
         .expect(404);
     });
 
-    it('keeps POST /providers/:providerId/payout-challenge public', async () => {
+         it('requires provider authentication for payout challenge creation', async () => {
       const app = buildApp();
-      const { providerId } = await onboardProvider(app);
+      const { providerId, providerSecret } = await onboardProvider(app);
 
-      // Challenge endpoint should work without provider key
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .send({})
+        .expect(401);
+
       const res = await request(app)
         .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
         .send({})
         .expect(200);
 
+      expect(res.body.data).toHaveProperty('id');
       expect(res.body.data).toHaveProperty('challenge');
       expect(res.body.data).toHaveProperty('expiresAt');
+    });
+
+    it('rejects an expired payout challenge', async () => {
+      const app = buildApp();
+      const { providerId, providerSecret, keypair } = await onboardProvider(app);
+
+      let now = Date.now();
+      const dateNowSpy = jest.spyOn(Date, 'now').mockImplementation(() => now);
+
+      try {
+        const challengeRes = await request(app)
+          .post(`/api/v3/providers/${providerId}/payout-challenge`)
+          .set('x-provider-key', providerSecret)
+          .send({})
+          .expect(200);
+
+        const challenge = challengeRes.body.data.challenge as string;
+        const signature = Buffer.from(
+          keypair.sign(Buffer.from(challenge)),
+        ).toString('base64');
+
+        now += 11 * 60 * 1000;
+
+        const verifyRes = await request(app)
+          .post(`/api/v3/providers/${providerId}/payout-verify`)
+          .set('x-provider-key', providerSecret)
+          .send({ signature });
+
+        expect(verifyRes.status).toBe(400);
+      } finally {
+        dateNowSpy.mockRestore();
+      }
+    });
+
+    it('allows two payout challenges to be verified independently once each', async () => {
+      const app = buildApp();
+      const { providerId, providerSecret, keypair } = await onboardProvider(app);
+
+      const firstChallengeRes = await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
+        .send({})
+        .expect(200);
+
+      const secondChallengeRes = await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
+        .send({})
+        .expect(200);
+
+      const firstChallenge = firstChallengeRes.body.data.challenge as string;
+      const secondChallenge = secondChallengeRes.body.data.challenge as string;
+
+      const firstSignature = Buffer.from(
+        keypair.sign(Buffer.from(firstChallenge)),
+      ).toString('base64');
+
+      const secondSignature = Buffer.from(
+        keypair.sign(Buffer.from(secondChallenge)),
+      ).toString('base64');
+
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
+        .send({ signature: firstSignature })
+        .expect(200);
+
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
+        .send({ signature: firstSignature })
+        .expect(400);
+
+      await request(app)
+        .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
+        .send({ signature: secondSignature })
+        .expect(200);
     });
   });
 
@@ -451,12 +537,14 @@ describe('v3 gateway routes', () => {
       // Create a challenge and sign it with the new address
       const challengeRes = await request(app)
         .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
         .send({});
       const challenge = challengeRes.body.data.challenge as string;
 
       const signature = Buffer.from(newKp.sign(Buffer.from(challenge))).toString('base64');
       await request(app)
         .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
         .send({ signature })
         .expect(200);
 
@@ -500,12 +588,14 @@ describe('v3 gateway routes', () => {
       // Create and verify a challenge
       const challengeRes = await request(app)
         .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
         .send({});
       const challenge = challengeRes.body.data.challenge as string;
 
       const signature = Buffer.from(newKp.sign(Buffer.from(challenge))).toString('base64');
       await request(app)
         .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
         .send({ signature })
         .expect(200);
 
@@ -660,12 +750,14 @@ describe('v3 gateway routes', () => {
       // Create and verify a challenge
       const challengeRes = await request(app)
         .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
         .send({});
       const challenge = challengeRes.body.data.challenge as string;
 
       const signature = Buffer.from(newKp.sign(Buffer.from(challenge))).toString('base64');
       await request(app)
         .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
         .send({ signature })
         .expect(200);
 
@@ -703,12 +795,14 @@ describe('v3 gateway routes', () => {
       // Create and verify a challenge
       const challengeRes = await request(app)
         .post(`/api/v3/providers/${providerId}/payout-challenge`)
+        .set('x-provider-key', providerSecret)
         .send({});
       const challenge = challengeRes.body.data.challenge as string;
 
       const signature = Buffer.from(newKp.sign(Buffer.from(challenge))).toString('base64');
       await request(app)
         .post(`/api/v3/providers/${providerId}/payout-verify`)
+        .set('x-provider-key', providerSecret)
         .send({ signature })
         .expect(200);
 

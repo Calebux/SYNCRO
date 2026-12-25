@@ -19,11 +19,27 @@ import {
 } from './metering-units';
 import { meterUsageLedgerService } from '../usage/meter-usage-ledger';
 import { receiptService } from '../../v3/receipt-runtime';
+import {
+  DEFAULT_TOP_UP_DEADLINE_MS,
+  STREAM_CONTENT_TYPE,
+  StreamReservationMeter,
+  createStreamUnitCounter,
+  encodeChunkFrame,
+  encodeStreamFrame,
+  streamTopUpBroker,
+  type StreamFrame,
+} from './stream-reservation';
 
 export interface UpstreamProvider {
   name: string;
   endpoint: string;
   forward: (req: Request, res: Response, body: any) => Promise<any>;
+  /**
+   * Streaming surface (reservation cutoff follow-up to #1446): when present,
+   * the gateway consumes this async iterable instead of buffering `forward`'s
+   * result, metering units chunk by chunk against the reservation.
+   */
+  openStream?: (req: Request, body: any) => AsyncIterable<string | Buffer | Record<string, unknown>>;
 }
 
 export interface ReservationRecord {
@@ -89,6 +105,23 @@ export class MeterReservationTracker {
     return true;
   }
 
+  /**
+   * Apply an accepted mid-stream top-up: grow the unit bound and the priced
+   * upper bound while the reservation is still held. Returns false when there
+   * is no held reservation under that id (already settled, or never minted).
+   */
+  extend(reservationId: string, additionalUnits: number, additionalPrice: number): boolean {
+    const res = this.reservations.get(reservationId);
+    if (!res || res.status !== 'reserved') return false;
+    res.reservationBound = (res.reservationBound ?? 0) + additionalUnits;
+    res.priceUpperBound += additionalPrice;
+    this.reservations.set(reservationId, res);
+    logger.info(
+      `[MeterReservation] Extended reservation ${reservationId} by ${additionalUnits} units`,
+    );
+    return true;
+  }
+
   release(reservationId: string, reason: string): boolean {
     const res = this.reservations.get(reservationId);
     if (!res || res.status !== 'reserved') return false;
@@ -130,6 +163,11 @@ export interface RoutePlan {
   requiredScope: string;
   providerId: string;
   extractor?: QuantityExtractor;
+  /** Streaming-only knobs: per-chunk unit counter and top-up policy. */
+  streamUnitCounter?: (chunk: unknown) => number;
+  topUpUnits?: number;
+  topUpDeadlineMs?: number;
+  topUpThresholdUnits?: number;
 }
 
 export interface GatewayContext {
@@ -150,11 +188,260 @@ export interface GatewayContext {
     fallbackUsed?: boolean;
     issuedAt: string;
     providerSignature: string;
+    /** Streaming receipts only: whether the meter ended the response early. */
+    streamTerminated?: boolean;
+    /** Why the meter ended the stream; absent when it ran to completion. */
+    terminationReason?: string;
   };
 }
 
 export interface GatewayRequest extends Request {
   gatewayCtx?: GatewayContext;
+}
+
+/**
+ * Resolve the chunk source for a streaming paid response, if this call is a
+ * stream at all. Providers expose `openStream`; the simulated path opts in
+ * with `stream: true` (plus `streamChunks`), which is how tests and local
+ * sandboxes exercise the cutoff without standing up a real upstream.
+ */
+function resolveStreamSource(
+  req: GatewayRequest,
+  upstreamProvider?: UpstreamProvider,
+): AsyncIterable<unknown> | null {
+  const open = upstreamProvider?.openStream;
+  if (typeof open === 'function') return open(req, req.body);
+  const body = req.body as { stream?: unknown; streamChunks?: unknown[] } | undefined;
+  if (body && body.stream === true) {
+    const chunks = Array.isArray(body.streamChunks) ? body.streamChunks : [];
+    return (async function* generateStream() {
+      for (const chunk of chunks) yield chunk;
+    })();
+  }
+  return null;
+}
+
+interface MeteredStreamDelivery {
+  req: GatewayRequest;
+  res: Response;
+  ctx: GatewayContext;
+  reservationTracker: MeterReservationTracker;
+  routePlan: RoutePlan;
+  reservationId: string;
+  requestHash: string;
+  source: AsyncIterable<unknown>;
+  /** Reactive flag set by the client-disconnect listener. */
+  isStreamDropped: () => boolean;
+}
+
+/**
+ * Forward a paid response chunk by chunk under a finite reservation.
+ *
+ * Every chunk is metered before it is written: the reservation must cover it,
+ * or the gateway asks the client for more state first. A top-up that arrives
+ * grows the hold and the held chunk goes out; one that does not (declined,
+ * rejected by admission, or past the deadline) terminates the stream cleanly
+ * — terminator frame, exact settlement of the units actually delivered, and a
+ * normal end of the response rather than a broken connection.
+ */
+async function deliverMeteredStream(delivery: MeteredStreamDelivery): Promise<void> {
+  const {
+    res,
+    ctx,
+    reservationTracker,
+    routePlan,
+    reservationId,
+    requestHash,
+    source,
+    isStreamDropped,
+  } = delivery;
+  const agentId = ctx.identity!.agentId;
+
+  res.status(200);
+  res.setHeader('content-type', STREAM_CONTENT_TYPE);
+  res.setHeader('cache-control', 'no-store');
+  res.setHeader('x-syncro-reservation-id', reservationId);
+  res.setHeader('x-syncro-stream-metered', '1');
+  res.flushHeaders?.();
+
+  const writeFrame = (frame: StreamFrame): void => {
+    res.write(encodeStreamFrame(frame));
+  };
+
+  const meter = new StreamReservationMeter({
+    reservationId,
+    unitName: routePlan.unitName,
+    unitPrice: routePlan.unitPrice,
+    reservationBound: routePlan.reservationBound,
+    settlementAsset: routePlan.settlementAsset,
+    streamUnitCounter: routePlan.streamUnitCounter,
+    topUpUnits: routePlan.topUpUnits,
+    topUpDeadlineMs: routePlan.topUpDeadlineMs,
+    topUpThresholdUnits: routePlan.topUpThresholdUnits,
+  });
+  const countUnits = createStreamUnitCounter(routePlan);
+
+  let terminationReason:
+    | 'reservation_exhausted'
+    | 'client_disconnected'
+    | 'upstream_error'
+    | null = null;
+
+  const settleExactlyDelivered = (): {
+    units: number;
+    amount: number;
+  } => {
+    const settlement = meter.settlement();
+    meter.terminate();
+
+    const committed = reservationTracker.commit(
+      reservationId,
+      settlement.amount,
+      settlement.units,
+      settlement.fallbackUsed,
+    );
+    if (!committed) {
+      // The disconnect listener can beat us to the tracker; the durable commit
+      // below still queues the served units for reconciliation, never drops.
+      logger.warn('[Gateway] Stream settlement found no held tracker reservation', {
+        reservationId,
+      });
+    }
+    spendCapService.consumeLocal(agentId, settlement.amount);
+    agentConsoleService.recordPresentedSpend(agentId, settlement.amount);
+    return { units: settlement.units, amount: settlement.amount };
+  };
+
+  try {
+    for await (const chunk of source) {
+      if (isStreamDropped()) {
+        terminationReason = 'client_disconnected';
+        break;
+      }
+
+      const chunkUnits = countUnits(chunk);
+      let plan = meter.planChunk(chunkUnits);
+
+      while (plan.action === 'forward_then_top_up' || plan.action === 'hold_for_top_up') {
+        if (plan.action === 'forward_then_top_up') {
+          writeFrame(encodeChunkFrame(chunk));
+          meter.commitChunk(chunkUnits);
+        }
+        const topUp = plan.topUp!;
+        writeFrame(topUp);
+        const grant = await streamTopUpBroker.publish({
+          topUpId: topUp.topUpId,
+          reservationId,
+          agentId,
+          unitName: routePlan.unitName,
+          additionalUnits: topUp.additionalUnits,
+          additionalAmount: topUp.additionalAmount,
+          settlementAsset: routePlan.settlementAsset,
+          deadlineMs: routePlan.topUpDeadlineMs ?? DEFAULT_TOP_UP_DEADLINE_MS,
+          requestedAtEpochMs: Date.now(),
+        });
+        if (!grant) {
+          // No fresh state arrived in time: stop serving value the hold does
+          // not cover, and bill exactly what already went out.
+          terminationReason = 'reservation_exhausted';
+          break;
+        }
+        meter.applyTopUp(grant.additionalUnits);
+        // Re-plan the held chunk against the extended hold before deciding
+        // again — it may now fit, or still need a further top-up.
+        plan = meter.planChunk(chunkUnits);
+      }
+
+      if (terminationReason) break;
+
+      if (plan.action === 'forward') {
+        writeFrame(encodeChunkFrame(chunk));
+        meter.commitChunk(chunkUnits);
+      } else if (plan.action === 'terminate') {
+        terminationReason = 'reservation_exhausted';
+        break;
+      }
+    }
+  } catch (err: any) {
+    logger.error('[Gateway] Metered stream failed mid-response', {
+      reservationId,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    terminationReason = 'upstream_error';
+    if (meter.currentDeliveredUnits === 0) {
+      // Nothing was served: release the whole hold, exactly like a failed
+      // buffered call.
+      const releaseReason = `Stream upstream failed: ${err?.message ?? 'unknown error'}`;
+      reservationTracker.release(reservationId, releaseReason);
+      await meterUsageLedgerService.release(reservationId, releaseReason);
+      writeFrame({
+        type: 'terminated',
+        reservationId,
+        unitName: routePlan.unitName,
+        reason: 'upstream_error',
+        deliveredUnits: 0,
+        chargedUnits: 0,
+        chargedAmount: 0,
+        receipt: null,
+      });
+      res.end();
+      return;
+    }
+  }
+
+  const settled = settleExactlyDelivered();
+
+  const ledgerCommit = await meterUsageLedgerService.commit({
+    reservationId,
+    actualUnits: settled.units,
+    actualAmount: settled.amount,
+    fallbackUsed: false,
+    unitPrice: routePlan.unitPrice,
+  });
+  if (!ledgerCommit.metered && !ledgerCommit.queuedForReplay) {
+    logger.error('[Gateway] Served stream usage could not be recorded for reconciliation', {
+      reservationId,
+      agentId,
+      amount: settled.amount,
+    });
+  }
+
+  const receipt = {
+    receiptId: `rcpt_${crypto.randomBytes(8).toString('hex')}`,
+    requestHash,
+    cost: settled.amount,
+    unitName: routePlan.unitName,
+    units: settled.units,
+    fallbackUsed: false,
+    issuedAt: new Date().toISOString(),
+    providerSignature: `sig_prov_${crypto.randomBytes(16).toString('hex')}`,
+    streamTerminated: terminationReason !== null,
+    ...(terminationReason ? { terminationReason } : {}),
+  };
+  ctx.receipt = receipt;
+
+  const finalFrame: StreamFrame = terminationReason
+    ? {
+        type: 'terminated',
+        reservationId,
+        unitName: routePlan.unitName,
+        reason: terminationReason,
+        deliveredUnits: meter.currentDeliveredUnits,
+        chargedUnits: settled.units,
+        chargedAmount: settled.amount,
+        receipt,
+      }
+    : {
+        type: 'completed',
+        reservationId,
+        unitName: routePlan.unitName,
+        deliveredUnits: settled.units,
+        chargedUnits: settled.units,
+        chargedAmount: settled.amount,
+        receipt,
+      };
+  writeFrame(finalFrame);
+  res.end();
 }
 
 export function createGatewayLifecycle() {
@@ -223,6 +510,10 @@ export function createGatewayLifecycle() {
         requiredScope: routeConfig.requiredScope,
         providerId: routeConfig.providerId,
         extractor: routeConfig.extractor,
+        streamUnitCounter: routeConfig.streamUnitCounter,
+        topUpUnits: routeConfig.topUpUnits,
+        topUpDeadlineMs: routeConfig.topUpDeadlineMs,
+        topUpThresholdUnits: routeConfig.topUpThresholdUnits,
       };
       next();
     },
@@ -444,6 +735,24 @@ export function createGatewayLifecycle() {
           }
 
           let upstreamResult: any;
+
+          const streamSource = resolveStreamSource(req, upstreamProvider);
+          if (streamSource) {
+            // Streaming paid response: meter chunk by chunk against the
+            // reservation, cut off (or extend) before the hold runs out.
+            await deliverMeteredStream({
+              req,
+              res,
+              ctx,
+              reservationTracker,
+              routePlan: ctx.routePlan!,
+              reservationId,
+              requestHash: postVerificationHash,
+              source: streamSource,
+              isStreamDropped: () => streamDropped,
+            });
+            return;
+          }
 
           if (upstreamProvider) {
             upstreamResult = await upstreamProvider.forward(req, res, req.body);

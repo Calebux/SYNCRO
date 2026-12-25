@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { Keypair } from '@stellar/stellar-sdk';
 import { DEFAULT_DEGRADED_POLICY } from '../../../packages/metering/src/degraded-admission';
 import { normalizeRateLimitPolicy, type RateLimitPolicy } from '../../../packages/metering/src/rate-limit';
 import {
@@ -8,12 +9,26 @@ import {
   ProviderRegistration,
   ProviderRevenue,
   ProviderRouteView,
+  ProviderSecretCredential,
   ProviderSettlement,
   RateCardVersion,
   RegisteredRoute,
   SettlementStatus,
 } from './types';
 import { assertPositiveSafeInteger, ROUTE_UNITS, validatePricingSchedule, type PricingTier, type RouteUnit } from './pricing';
+import { generateProviderKey, parseProviderKey, secretMatchesHash } from './provider-credentials';
+
+/** Default rotation grace window: a superseded key keeps working for 24h. */
+export const DEFAULT_SECRET_GRACE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Result of minting a provider key (#1974). The plaintext `secret` is present
+ * only here, to be returned to the provider exactly once; it is never stored.
+ */
+export interface IssuedProviderCredential {
+  provider: ProviderRegistration;
+  secret: string;
+}
 
 export interface RegisterProviderInput {
   identity: string;
@@ -185,57 +200,146 @@ export interface ProviderRouteChangeEvent {
  */
 export type ProviderRouteAuditSink = (event: ProviderRouteChangeEvent) => void;
 
+/** How long a payout-change challenge stays valid after it is issued. */
+export const PAYOUT_CHANGE_CHALLENGE_TTL_MS = 10 * 60 * 1000;
+
+/**
+ * A one-time challenge that proves control of a *new* payout address. It is
+ * bound to one provider and one address, must be signed by that address, and
+ * can be spent on exactly one payout change.
+ */
+export interface PayoutChangeChallenge {
+  challengeId: string;
+  providerId: string;
+  newAddress: string;
+  /** The exact text the new address must sign. */
+  challenge: string;
+  issuedAt: string;
+  expiresAt: string;
+  verifiedAt: string | null;
+  usedAt: string | null;
+}
+
 export class InMemoryProviderStore {
   private readonly providers = new Map<string, ProviderRegistration>();
   private readonly routes = new Map<string, RegisteredRoute>();
   private readonly rateCards = new Map<string, RateCardVersion>();
   private readonly settlements = new Map<string, ProviderSettlement>();
   private readonly pendingPayoutChanges = new Map<string, PendingPayoutChange>();
+  /** Index from a key's public `keyId` to its provider, for O(1) auth lookup. */
+  private readonly credentialIndex = new Map<string, string>();
+  private readonly payoutChangeChallenges = new Map<string, PayoutChangeChallenge>();
   private readonly auditSink?: ProviderRouteAuditSink;
+  private readonly clock: () => number;
 
-  constructor(auditSink?: ProviderRouteAuditSink) {
+  constructor(auditSink?: ProviderRouteAuditSink, clock: () => number = Date.now) {
     this.auditSink = auditSink;
+    this.clock = clock;
   }
 
   private emitRouteChange(event: ProviderRouteChangeEvent): void {
     this.auditSink?.(event);
   }
 
-  registerProvider(input: RegisterProviderInput): ProviderRegistration {
+  registerProvider(input: RegisterProviderInput): IssuedProviderCredential {
     const providerId = randomUUID();
-    const providerSecret = randomUUID();
     const createdAt = nowIso();
+    const minted = generateProviderKey();
     const record: ProviderRegistration = {
       providerId,
-      providerSecret,
+      secretCredentials: [
+        { keyId: minted.keyId, secretHash: minted.secretHash, createdAt, expiresAt: null },
+      ],
       identity: input.identity,
       payoutAddress: input.payoutAddress,
       upstreamBaseUrl: input.upstreamBaseUrl,
       agreementTerms: input.agreementTerms,
       mode: input.mode,
       payoutVerified: false,
-      payoutChallenge: null,
+      payoutChallenges: [],
       degradedMode: normalizeDegradedMode(input.degradedMode),
       rateLimit: normalizeRateLimitPolicy(input.rateLimit),
       createdAt,
       updatedAt: createdAt,
     };
     this.providers.set(providerId, record);
-    return record;
+    this.credentialIndex.set(minted.keyId, providerId);
+    return { provider: record, secret: minted.key };
   }
 
   getProvider(providerId: string): ProviderRegistration | null {
     return this.providers.get(providerId) ?? null;
   }
 
-  /** Look up a provider by its secret key (for provider auth). */
-  getProviderBySecret(secret: string): ProviderRegistration | null {
-    for (const provider of this.providers.values()) {
-      if (provider.providerSecret === secret) {
-        return provider;
+  /**
+   * Look up a provider by a presented key (for provider auth). The key's public
+   * prefix selects a single credential via the index; the secret is then
+   * verified in constant time against the stored hash. Expired (rotated-out,
+   * past grace) credentials never authenticate.
+   */
+  getProviderBySecret(key: string): ProviderRegistration | null {
+    const parsed = parseProviderKey(key);
+    if (!parsed) return null;
+    const providerId = this.credentialIndex.get(parsed.keyId);
+    if (!providerId) return null;
+    const provider = this.providers.get(providerId);
+    if (!provider) return null;
+    const credential = provider.secretCredentials.find((c) => c.keyId === parsed.keyId);
+    if (!credential) return null;
+    if (this.isExpired(credential, this.clock())) return null;
+    if (!secretMatchesHash(parsed.secret, credential.secretHash)) return null;
+    return provider;
+  }
+
+  /**
+   * Rotate a provider's key (#1974). A fresh key is issued and becomes the
+   * active credential; the previously active key(s) keep working until
+   * `graceMs` has elapsed, so a provider can roll the new key out without an
+   * outage. The new plaintext key is returned exactly once.
+   */
+  rotateProviderSecret(
+    providerId: string,
+    graceMs: number = DEFAULT_SECRET_GRACE_MS,
+  ): IssuedProviderCredential {
+    const provider = this.getProvider(providerId);
+    if (!provider) {
+      throw new Error('provider not found');
+    }
+    const now = this.clock();
+    const grace = Math.max(0, graceMs);
+    const graceExpiry = new Date(now + grace).toISOString();
+    for (const credential of provider.secretCredentials) {
+      if (credential.expiresAt === null) {
+        credential.expiresAt = graceExpiry;
       }
     }
-    return null;
+    const minted = generateProviderKey();
+    provider.secretCredentials.push({
+      keyId: minted.keyId,
+      secretHash: minted.secretHash,
+      createdAt: new Date(now).toISOString(),
+      expiresAt: null,
+    });
+    this.credentialIndex.set(minted.keyId, providerId);
+    this.pruneExpiredCredentials(provider, now);
+    provider.updatedAt = new Date(now).toISOString();
+    this.providers.set(providerId, provider);
+    return { provider, secret: minted.key };
+  }
+
+  private isExpired(credential: ProviderSecretCredential, now: number): boolean {
+    return credential.expiresAt !== null && Date.parse(credential.expiresAt) <= now;
+  }
+
+  /** Drop credentials whose grace window has fully elapsed, and their index entries. */
+  private pruneExpiredCredentials(provider: ProviderRegistration, now: number): void {
+    provider.secretCredentials = provider.secretCredentials.filter((credential) => {
+      if (this.isExpired(credential, now)) {
+        this.credentialIndex.delete(credential.keyId);
+        return false;
+      }
+      return true;
+    });
   }
 
   saveProvider(provider: ProviderRegistration): void {
@@ -257,9 +361,78 @@ export class InMemoryProviderStore {
     }
     provider.payoutAddress = nextAddress;
     provider.payoutVerified = false;
-    provider.payoutChallenge = null;
+    provider.payoutChallenges = [];
     this.saveProvider(provider);
     return provider;
+  }
+
+  /**
+   * Issue a one-time challenge for moving this provider's payouts to
+   * `newAddress`. The caller must sign `challenge` with the new address's key
+   * and pass the signature to `verifyPayoutChangeChallenge` before the
+   * returned `challengeId` is accepted by `createPendingPayoutChange`.
+   */
+  issuePayoutChangeChallenge(
+    providerId: string,
+    newAddress: string,
+    ttlMs: number = PAYOUT_CHANGE_CHALLENGE_TTL_MS,
+  ): Pick<PayoutChangeChallenge, 'challengeId' | 'challenge' | 'expiresAt'> {
+    if (!this.getProvider(providerId)) {
+      throw new Error('provider not found');
+    }
+    const address = newAddress.trim();
+    try {
+      Keypair.fromPublicKey(address);
+    } catch {
+      throw new Error('new payout address is not a valid Stellar public key');
+    }
+    const challengeId = randomUUID();
+    const issuedAt = nowIso();
+    const record: PayoutChangeChallenge = {
+      challengeId,
+      providerId,
+      newAddress: address,
+      challenge: `syncro-payout-change:${providerId}:${address}:${challengeId}`,
+      issuedAt,
+      expiresAt: new Date(Date.parse(issuedAt) + ttlMs).toISOString(),
+      verifiedAt: null,
+      usedAt: null,
+    };
+    this.payoutChangeChallenges.set(challengeId, record);
+    return { challengeId, challenge: record.challenge, expiresAt: record.expiresAt };
+  }
+
+  /**
+   * Check that the new address signed the challenge, and mark it verified.
+   * The signature is base64 over the exact `challenge` text.
+   */
+  verifyPayoutChangeChallenge(providerId: string, challengeId: string, signatureBase64: string): void {
+    const record = this.usablePayoutChangeChallenge(providerId, challengeId);
+    const verified = Keypair.fromPublicKey(record.newAddress).verify(
+      Buffer.from(record.challenge),
+      Buffer.from(signatureBase64, 'base64'),
+    );
+    if (!verified) {
+      throw new Error('invalid payout change signature');
+    }
+    record.verifiedAt = nowIso();
+  }
+
+  /** The challenge, if it exists for this provider, is unexpired and unused. */
+  private usablePayoutChangeChallenge(providerId: string, challengeId: string): PayoutChangeChallenge {
+    const record = this.payoutChangeChallenges.get(challengeId);
+    // A challenge issued to another provider is reported as unknown so its
+    // existence does not leak across providers.
+    if (!record || record.providerId !== providerId) {
+      throw new Error('payout change challenge not found');
+    }
+    if (record.usedAt) {
+      throw new Error('payout change challenge has already been used');
+    }
+    if (Date.parse(record.expiresAt) <= Date.now()) {
+      throw new Error('payout change challenge has expired');
+    }
+    return record;
   }
 
   /**
@@ -284,6 +457,13 @@ export class InMemoryProviderStore {
     if (provider.payoutAddress === newAddress) {
       throw new Error('new payout address must differ from the current address');
     }
+    const challenge = this.usablePayoutChangeChallenge(input.providerId, input.challengeId);
+    if (challenge.newAddress !== newAddress) {
+      throw new Error('payout change challenge was issued for a different address');
+    }
+    if (!challenge.verifiedAt) {
+      throw new Error('payout change challenge has not been signed by the new address');
+    }
     // Check for an existing pending change that hasn't been applied or cancelled yet
     const existingPending = [...this.pendingPayoutChanges.values()].find(
       (change) => change.providerId === input.providerId && change.status === 'pending',
@@ -291,6 +471,10 @@ export class InMemoryProviderStore {
     if (existingPending) {
       throw new Error('a pending payout change already exists; cancel it first or wait for the cooling-off window');
     }
+
+    // Spend the challenge only once every check has passed, so a rejected
+    // request does not burn it.
+    challenge.usedAt = nowIso();
 
     const changeId = randomUUID();
     const now = new Date().toISOString();
@@ -379,7 +563,7 @@ export class InMemoryProviderStore {
     this.pendingPayoutChanges.set(input.changeId, change);
     provider.payoutAddress = change.newAddress;
     provider.payoutVerified = false;
-    provider.payoutChallenge = null;
+    provider.payoutChallenges = [];
     this.saveProvider(provider);
     return provider;
   }
@@ -483,11 +667,14 @@ export class InMemoryProviderStore {
     if (duplicate) {
       throw new Error('route already registered for provider');
     }
+    // Compile once; throws on an invalid pattern before anything is persisted.
+    const compiledPattern = compilePattern(pattern);
     const routeId = randomUUID();
     const route: RegisteredRoute = {
       routeId,
       providerId: input.providerId,
       pathPattern: pattern,
+      compiledPattern,
       method,
       unit: input.unit,
       priceStroops: input.priceStroops,
@@ -557,6 +744,10 @@ export class InMemoryProviderStore {
           ? normalizeRateLimitPolicy(patch.rateLimit)
           : existing.rateLimit,
     };
+    // Recompile whenever the pattern changes.
+    const nextPattern = next.pathPattern;
+    next.compiledPattern =
+      nextPattern === existing.pathPattern ? existing.compiledPattern : compilePattern(nextPattern);
     next.scopeKey = buildScopeKey(next.method, next.pathPattern);
 
     validatePricingSchedule({ freeUnits: next.freeUnits, tiers: next.tiers }, next.priceStroops);
@@ -703,7 +894,7 @@ export class InMemoryProviderStore {
       (route) =>
         route.providerId === providerId &&
         route.method === normalized &&
-        pathMatchesPattern(requestPath, route.pathPattern),
+        route.compiledPattern.test(requestPath),
     );
     matches.sort((a, b) => compareSpecificity(a.pathPattern, b.pathPattern));
     return matches[0] ?? null;
@@ -769,6 +960,74 @@ export class InMemoryProviderStore {
 }
 
 /**
+ * Validate and normalise an agent-supplied paid-call path (#1950).
+ *
+ * Rules enforced:
+ *  1. Must start with exactly one `/` — rejects absolute URLs (`https://…`),
+ *     protocol-relative URLs (`//attacker.example/x`), empty strings, and
+ *     bare paths without a leading slash.
+ *  2. Must not contain `..` path traversal segments, including their
+ *     percent-encoded forms (`%2e%2e`, `%2E%2E`, mixed case, etc.).
+ *  3. The path is normalised with `URL.pathname` (removes redundant `.` and
+ *     encoded characters) before the caller uses it.
+ *
+ * Returns the normalised path string on success. Throws a
+ * `PaidCallRequestError` (400) on any violation so the caller never touches
+ * the upstream with a path the provider did not register.
+ *
+ * @throws {Error} with message 'invalid paid-call path' on any violation.
+ */
+export function validatePaidCallPath(path: string): string {
+  // ── Rule 1: must start with exactly one '/' ──────────────────────────
+  // This rejects:
+  //   - absolute URLs     ("https://evil.example/x")
+  //   - protocol-relative ("//evil.example/x")
+  //   - bare words        ("evil")
+  //   - empty strings     ("")
+  if (typeof path !== 'string' || !/^\/[^/]/.test(path) && path !== '/') {
+    // Allow exactly "/" on its own, or "/something" that does not start with "//"
+    // The regex above already covers both — but spell it out clearly:
+    if (typeof path !== 'string' || !path.startsWith('/') || path.startsWith('//')) {
+      throw new Error('invalid paid-call path');
+    }
+  }
+
+  // ── Rule 2: reject '..' traversal (raw and percent-encoded) ──────────
+  // Decode percent-encoding once, then check for dot-dot segments.
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(path);
+  } catch {
+    throw new Error('invalid paid-call path');
+  }
+  // Check for '..' as a path segment in either the raw or decoded string.
+  const hasDotDot = (s: string) => /(^|\/)\.\.($|\/)/.test(s);
+  if (hasDotDot(path) || hasDotDot(decoded)) {
+    throw new Error('invalid paid-call path');
+  }
+
+  // ── Normalise ─────────────────────────────────────────────────────────
+  // Using URL.pathname normalises redundant '/./' segments, percent-encoding
+  // oddities, etc. We use a fixed dummy base so only the path is parsed.
+  let normalised: string;
+  try {
+    normalised = new URL(path, 'http://x').pathname;
+  } catch {
+    throw new Error('invalid paid-call path');
+  }
+
+  // After normalisation, re-apply rule 1 and rule 2 on the result.
+  if (!normalised.startsWith('/') || normalised.startsWith('//')) {
+    throw new Error('invalid paid-call path');
+  }
+  if (hasDotDot(normalised)) {
+    throw new Error('invalid paid-call path');
+  }
+
+  return normalised;
+}
+
+/**
  * Sandbox rule (#1699): staging providers are testnet-only with separate
  * keys and data; they must never serve mainnet traffic. Production
  * providers require the mainnet runtime.
@@ -789,9 +1048,22 @@ export function assertNetworkForMode(mode: ProviderMode, network: ProviderNetwor
   }
 }
 
+// ---------------------------------------------------------------------------
+// Route-pattern grammar (issue #1959) — implementation in route-pattern.ts
+// ---------------------------------------------------------------------------
+// compilePattern and RoutePattern are re-exported above.
+// The store uses compilePattern internally and stores the result on each route.
+
 /**
  * Order two path patterns by specificity (most specific first).
- * See `findRoute` for the documented precedence rules.
+ * See `findRoute` for the documented precedence rules (#1698, #1959).
+ *
+ * Specificity order, comparing `/`-separated segments left to right:
+ *   1. At the first differing segment, a static segment beats `*`, and `*`
+ *      beats `**`.
+ *   2. When all shared segments agree, the longer (more-segments) pattern wins.
+ *   3. Lexicographic order as a deterministic final tie-break (two identical
+ *      patterns cannot coexist — registration rejects them).
  */
 function compareSpecificity(a: string, b: string): number {
   if (a === b) return 0;
@@ -800,22 +1072,18 @@ function compareSpecificity(a: string, b: string): number {
   const shared = Math.min(segA.length, segB.length);
   for (let i = 0; i < shared; i += 1) {
     if (segA[i] === segB[i]) continue;
-    // At the first differing segment, a static segment beats a wildcard.
-    const wildA = segA[i].includes('*');
-    const wildB = segB[i].includes('*');
-    if (wildA !== wildB) return wildA ? 1 : -1;
+    const rankA = segRank(segA[i]);
+    const rankB = segRank(segB[i]);
+    if (rankA !== rankB) return rankA - rankB; // lower rank = more specific
     return segA[i] < segB[i] ? -1 : 1;
   }
-  // All shared segments equal: the longer pattern is more specific.
   if (segA.length !== segB.length) return segB.length - segA.length;
   return a < b ? -1 : 1;
 }
 
-function pathMatchesPattern(path: string, pattern: string): boolean {
-  const regex = new RegExp(
-    `^${pattern
-      .replace(/[.+?^${}()|[\]\\*]/g, '\\$&')
-      .replace(/\\\*/g, '.*')}$`,
-  );
-  return regex.test(path);
+/** Lower is more specific: 0 = literal, 1 = single wildcard, 2 = globstar. */
+function segRank(seg: string): number {
+  if (seg === '**') return 2;
+  if (seg === '*') return 1;
+  return 0;
 }

@@ -1,5 +1,7 @@
 import { createPublicKey, verify } from "node:crypto";
-import type { PaidReceipt, PaidReceiptPayload } from "./types.js";
+import type { PaidReceipt, PaidReceiptPayload, PaidResponseMetadata } from "./types.js";
+
+export const PAID_RECEIPT_HEADER = "x-paid-receipt";
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -21,6 +23,50 @@ export function receiptPayloadMessage(payload: PaidReceiptPayload): string {
 export function decodeReceiptHeader(headerValue: string): PaidReceipt {
   const decoded = Buffer.from(headerValue, "base64url").toString("utf8");
   return JSON.parse(decoded) as PaidReceipt;
+}
+
+/**
+ * Extract a receipt from a fetch `Response` or `Headers` object. Returns `null`
+ * when the header is absent or cannot be decoded, so adapters can share one
+ * decoding path.
+ */
+export function extractReceiptFromHeaders(
+  source: Response | Headers | { headers?: Headers | Record<string, string | string[] | undefined> },
+): PaidReceipt | null {
+  let raw: string | null | undefined;
+  if (source instanceof Headers) {
+    raw = source.get(PAID_RECEIPT_HEADER);
+  } else if (typeof Response !== "undefined" && source instanceof Response) {
+    raw = source.headers.get(PAID_RECEIPT_HEADER);
+  } else if (source && "headers" in source && source.headers) {
+    const headers = source.headers;
+    if (headers instanceof Headers) {
+      raw = headers.get(PAID_RECEIPT_HEADER);
+    } else {
+      const record = headers as Record<string, string | string[] | undefined>;
+      const value = record[PAID_RECEIPT_HEADER] ?? record[PAID_RECEIPT_HEADER.toUpperCase()];
+      raw = Array.isArray(value) ? value[0] : value;
+    }
+  }
+  if (!raw) return null;
+  try {
+    return decodeReceiptHeader(raw);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Build the `PaidResponseMetadata` object attached to adapter responses.
+ */
+export function attachReceiptMetadata(
+  receipt: PaidReceipt | null,
+  extra?: Partial<PaidResponseMetadata>,
+): PaidResponseMetadata {
+  return {
+    receipt,
+    ...extra,
+  };
 }
 
 export function verifyReceipt(receipt: PaidReceipt): boolean {
@@ -58,6 +104,7 @@ export function verifyReceiptWithKeyRotation(
     quantity: receipt.quantity,
     amount: receipt.amount,
     rateCardVersion: receipt.rateCardVersion,
+    ...(receipt.rateCardHash === undefined ? {} : { rateCardHash: receipt.rateCardHash }),
     exchangeRate: receipt.exchangeRate,
     channelId: receipt.channelId,
     stateNonce: receipt.stateNonce,
@@ -77,5 +124,11 @@ export function verifyReceiptWithKeyRotation(
   } catch {
     return { ok: false, reason: 'bad_signature' };
   }
+}
+
+export function verifyReceiptRateCardHash(receipt: PaidReceipt, committedHash: string): boolean {
+  return typeof receipt.rateCardHash === 'string'
+    && receipt.rateCardHash.length > 0
+    && receipt.rateCardHash === committedHash;
 }
 

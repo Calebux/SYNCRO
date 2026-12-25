@@ -584,6 +584,54 @@ fn watchtower_submit_newer_state_during_dispute_window() {
     assert_eq!(token_client.balance(&watchtower), wt_before + 50);
 }
 
+/// After a successful watchtower submission near the deadline, the deadline
+/// is extended to now + dispute_window, giving the other party a full fresh
+/// window to respond — same behaviour as `dispute`.
+#[test]
+fn watchtower_submit_resets_deadline_to_full_window() {
+    let (env, client, depositor, counterparty, watchtower, _token, token_client, channel_id) =
+        setup_watchtower();
+
+    client.register_watchtower(&channel_id, &depositor, &watchtower, &50);
+    client.initiate_close(&channel_id, &700, &250, &1, &depositor);
+
+    let before_submit = client.get_channel(&channel_id).unwrap();
+    // Advance to just before the original deadline.
+    let near_expiry = before_submit.dispute_deadline - 1;
+    env.ledger().set_timestamp(near_expiry);
+
+    // Watchtower submits a newer state near the deadline.
+    client.watchtower_submit(
+        &channel_id,
+        &watchtower,
+        &600,
+        &350,
+        &2,
+        &depositor,
+        &counterparty,
+    );
+
+    let after_submit = client.get_channel(&channel_id).unwrap();
+    // New deadline must be now + W, not the original deadline.
+    let expected_new_deadline = near_expiry + W;
+    assert_eq!(
+        after_submit.dispute_deadline,
+        expected_new_deadline,
+        "watchtower_submit must reset deadline to now + dispute_window"
+    );
+    // finalize must still be blocked (new window is active).
+    let result = client.try_finalize(&channel_id, &2);
+    assert_eq!(result, Err(Ok(Error::DisputeWindowActive)));
+
+    // After the reset window elapses, finalize succeeds.
+    env.ledger().set_timestamp(after_submit.dispute_deadline + 1);
+    let dep_before = token_client.balance(&depositor);
+    let cp_before = token_client.balance(&counterparty);
+    client.finalize(&channel_id, &2);
+    assert_eq!(token_client.balance(&depositor), dep_before + 600);
+    assert_eq!(token_client.balance(&counterparty), cp_before + 350);
+}
+
 #[test]
 fn watchtower_submit_older_state_rejected() {
     let (_env, client, depositor, counterparty, watchtower, _token, _tc, channel_id) =
@@ -954,13 +1002,25 @@ fn neg_finalize_wrong_state() {
 }
 
 #[test]
-fn neg_top_up_unauthorized() {
-    let (env, _a, depositor, counterparty, token, _t) = setup();
+fn sponsor_top_up_is_paid_to_depositor_on_close() {
+    let (env, _a, depositor, counterparty, token, token_client) = setup();
     let client = register_contract(&env);
-    let stranger = Address::generate(&env);
+    let sponsor = Address::generate(&env);
+    let asset_admin = StellarAssetClient::new(&env, &token);
+    asset_admin.mint(&sponsor, &1_000i128);
     let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
-    let result = client.try_top_up(&channel_id, &10, &stranger);
-    assert_eq!(result, Err(Ok(Error::Unauthorized)));
+
+    let sponsor_before = token_client.balance(&sponsor);
+    let depositor_before_close = token_client.balance(&depositor);
+    client.top_up(&channel_id, &50, &sponsor);
+    assert_eq!(token_client.balance(&sponsor), sponsor_before - 50);
+
+    client.initiate_close(&channel_id, &150, &0, &1, &depositor);
+    let closing = client.get_channel(&channel_id).unwrap();
+    env.ledger().set_timestamp(closing.dispute_deadline + 1);
+    client.finalize(&channel_id, &1);
+
+    assert_eq!(token_client.balance(&depositor), depositor_before_close + 150);
 }
 
 #[test]
@@ -1158,4 +1218,18 @@ fn split_recipient_missing_trustline_reverts_finalisation() {
     // Channel remains finalisable once the configuration is corrected.
     client.finalize(&channel_id, &1);
     assert_eq!(client.get_channel(&channel_id).unwrap().state, ChannelState::Closed);
+}
+
+// ── Overflow tests ──────────────────────────────────────────────────────────
+
+#[test]
+fn top_up_overflow_returns_typed_error() {
+    let (env, _admin, depositor, counterparty, token, _token_client) = setup();
+    let client = register_contract(&env);
+
+    let channel_id = client.open_channel(&depositor, &counterparty, &token, &100, &W);
+
+    // balance_a starts at 100; adding i128::MAX overflows.
+    let result = client.try_top_up(&channel_id, &i128::MAX, &depositor);
+    assert_eq!(result, Err(Ok(Error::BalanceOverflow)));
 }

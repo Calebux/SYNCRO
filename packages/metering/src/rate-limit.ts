@@ -73,6 +73,14 @@ export function normalizeRateLimitPolicy(input: Partial<RateLimitPolicy> | undef
   return policy;
 }
 
+/** Subset of RateLimiter consumed by callers that only need policy + consume. */
+export interface RateLimiterLike {
+  setPolicy(route: string, policy: Partial<RateLimitPolicy>): void;
+  clearPolicy(route: string): void;
+  policyFor(route: string): RateLimitPolicy | undefined;
+  consume(agentId: string, route: string, tokens?: number): RateLimitDecision | Promise<RateLimitDecision>;
+}
+
 /**
  * Token-bucket rate limiter for the metering core (Issue #1447).
  *
@@ -81,7 +89,7 @@ export function normalizeRateLimitPolicy(input: Partial<RateLimitPolicy> | undef
  * A route without a policy is unlimited — wiring always installs one, because
  * "unlimited" is not a default we ship.
  */
-export class RateLimiter {
+export class RateLimiter implements RateLimiterLike {
   private readonly policies = new Map<string, RateLimitPolicy>();
   private readonly buckets = new Map<string, { tokens: number; updatedAtMs: number }>();
 

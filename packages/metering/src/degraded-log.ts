@@ -42,6 +42,16 @@ export interface DegradedUsageRecord {
   amount: number;
   /** ISO timestamp the call was metered at (meter clock, not client time). */
   meteredAt: string;
+  /**
+   * Stable identifier for the process/container that wrote this record
+   * (Issue #1964). Two gateway instances must write different values so
+   * reconciliation can see records from every instance even when the store
+   * is shared.
+   *
+   * Consumers should treat this as an opaque label — do not parse it.
+   * Optional so callers that have not set an instance id are not broken.
+   */
+  instanceId?: string;
 }
 
 /**

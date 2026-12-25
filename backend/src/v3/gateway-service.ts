@@ -1,11 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import { Keypair } from '@stellar/stellar-sdk';
 import type { DegradedAdmissionController, DegradedAdmissionDecision } from '../../../packages/metering/src/degraded-admission';
-import type { RateLimiter } from '../../../packages/metering/src/rate-limit';
+import type { RateLimiterLike } from '../../../packages/metering/src/rate-limit';
 import { OverageError } from '../../../packages/metering/src/errors';
 import {
   InMemoryProviderStore,
+  IssuedProviderCredential,
   assertNetworkForMode,
+  validatePaidCallPath,
   RecordSettlementInput,
   RegisterProviderInput,
   RegisterRouteInput,
@@ -22,10 +24,12 @@ import { auditProviderPayoutAddressChanged, auditOperatorOverride } from '../ser
 import { v3NotificationDispatch } from '../services/v3-notification-dispatch';
 import {
   AgentRegistryGrant,
+  GrantNotFoundError,
   MeterDegradedError,
   MeterInsufficientFundsError,
   MeterRateLimitedError,
   PaidCallRequestError,
+  ProviderNotFoundError,
   PaidReceipt,
   PendingPayoutChange,
   ProviderRegistration,
@@ -178,7 +182,7 @@ export class InMemoryAgentRegistryReader implements AgentRegistryReader {
   async getGrant(agentId: string): Promise<AgentRegistryGrant> {
     const grant = this.grants.get(agentId);
     if (!grant) {
-      throw new Error('grant not found');
+      throw new GrantNotFoundError(agentId);
     }
     return grant;
   }
@@ -213,13 +217,22 @@ export class V3GatewayService {
      * tests; production wiring always supplies one, because "unlimited" is
      * not a default we ship.
      */
-    private readonly rateLimiter?: RateLimiter,
+    private readonly rateLimiter?: RateLimiterLike,
   ) {}
 
-  registerProvider(input: RegisterProviderInput): ProviderRegistration {
-    const provider = this.providers.registerProvider(input);
-    this.degraded?.setPolicy(provider.providerId, provider.degradedMode);
-    return provider;
+  registerProvider(input: RegisterProviderInput): IssuedProviderCredential {
+    const issued = this.providers.registerProvider(input);
+    this.degraded?.setPolicy(issued.provider.providerId, issued.provider.degradedMode);
+    return issued;
+  }
+
+  /**
+   * Rotate this provider's authentication key (#1974). Issues a new key and
+   * keeps the current one valid for a grace window so the provider can roll it
+   * out without downtime. The new plaintext key is returned exactly once.
+   */
+  rotateProviderSecret(providerId: string, graceMs?: number): IssuedProviderCredential {
+    return this.providers.rotateProviderSecret(providerId, graceMs);
   }
 
   /**
@@ -268,6 +281,16 @@ export class V3GatewayService {
    * cooling-off window, during which settlements continue to the
    * old address.
    */
+  /** Issue a one-time challenge the new payout address must sign. */
+  createPayoutChangeChallenge(providerId: string, newAddress: string) {
+    return this.providers.issuePayoutChangeChallenge(providerId, newAddress);
+  }
+
+  /** Verify the new address signed its payout-change challenge. */
+  verifyPayoutChangeChallenge(providerId: string, challengeId: string, signatureBase64: string): void {
+    this.providers.verifyPayoutChangeChallenge(providerId, challengeId, signatureBase64);
+  }
+
   async createPendingPayoutChange(input: CreatePayoutChangeInput): Promise<PendingPayoutChange> {
     const change = this.providers.createPendingPayoutChange(input);
     const provider = this.providers.readProvider(input.providerId);
@@ -455,32 +478,67 @@ export class V3GatewayService {
     return result;
   }
 
-  createPayoutChallenge(providerId: string): { challenge: string } {
+  createPayoutChallenge(providerId: string): {
+    id: string;
+    challenge: string;
+    expiresAt: string;
+  } {
     const provider = this.getProviderOrThrow(providerId);
-    const challenge = `syncro-payout:${provider.providerId}:${randomUUID()}`;
-    provider.payoutChallenge = challenge;
+    const now = Date.now();
+    provider.payoutChallenges = provider.payoutChallenges.filter(
+      (item) => Date.parse(item.expiresAt) > now,
+    );
+
+    const challenge = {
+      id: randomUUID(),
+      challenge: `syncro-payout:${provider.providerId}:${randomUUID()}`,
+      expiresAt: new Date(now + 10 * 60 * 1000).toISOString(),
+    };
+
+    // Keep a small bounded set of outstanding challenges per provider.
+    provider.payoutChallenges.push(challenge);
+    if (provider.payoutChallenges.length > 5) {
+      provider.payoutChallenges.shift();
+    }
+
     this.providers.saveProvider(provider);
-    return { challenge };
+    return challenge;
   }
 
   verifyPayoutChallenge(providerId: string, signatureBase64: string): ProviderRegistration {
     const provider = this.getProviderOrThrow(providerId);
-    if (!provider.payoutChallenge) {
+    if (provider.payoutChallenges.length === 0) {
       throw new Error('payout challenge not created');
     }
 
+    const now = Date.now();
+    const activeChallenges = provider.payoutChallenges.filter(
+      (item) => Date.parse(item.expiresAt) > now,
+    );
+    const hadExpiredChallenge = activeChallenges.length !== provider.payoutChallenges.length;
+
+    if (activeChallenges.length === 0) {
+      provider.payoutChallenges = [];
+      this.providers.saveProvider(provider);
+      throw new Error(hadExpiredChallenge ? 'payout challenge expired' : 'payout challenge not created');
+    }
+
     const signature = Buffer.from(signatureBase64, 'base64');
-    const verified = Keypair.fromPublicKey(provider.payoutAddress).verify(
-      Buffer.from(provider.payoutChallenge),
-      signature,
+    const keypair = Keypair.fromPublicKey(provider.payoutAddress);
+    const matchingChallenge = activeChallenges.find((item) =>
+      keypair.verify(Buffer.from(item.challenge), signature),
     );
 
-    if (!verified) {
+    if (!matchingChallenge) {
+      provider.payoutChallenges = activeChallenges;
+      if (hadExpiredChallenge) this.providers.saveProvider(provider);
       throw new Error('invalid payout signature');
     }
 
+    provider.payoutChallenges = activeChallenges.filter(
+      (item) => item.id !== matchingChallenge.id,
+    );
     provider.payoutVerified = true;
-    provider.payoutChallenge = null;
     this.providers.saveProvider(provider);
     return provider;
   }
@@ -524,7 +582,17 @@ export class V3GatewayService {
     // mainnet traffic refused); production requires the mainnet runtime.
     assertNetworkForMode(provider.mode, process.env.STELLAR_NETWORK);
 
-    const route = this.providers.findRoute(input.providerId, input.method, input.path);
+    // Path security (#1950): validate before route matching or upstream call.
+    // validatePaidCallPath throws a plain Error on any violation; map it to
+    // PaidCallRequestError (400) so the taxonomy code is correct.
+    let safePath: string;
+    try {
+      safePath = validatePaidCallPath(input.path);
+    } catch {
+      throw new PaidCallRequestError('invalid paid-call path');
+    }
+
+    const route = this.providers.findRoute(input.providerId, input.method, safePath);
     if (!route) {
       throw new PaidCallRequestError('route not registered for provider');
     }
@@ -540,10 +608,10 @@ export class V3GatewayService {
     //    Retry-After hint: the agent is told to back off, not that it ran out
     //    of funds. Throttled calls consume neither tokens nor the cap.
     // -----------------------------------------------------------------------
-    const rateDecision = this.rateLimiter?.consume(input.agentId, route.routeId) ?? {
+    const rateDecision = await (this.rateLimiter?.consume(input.agentId, route.routeId) ?? Promise.resolve({
       allowed: true,
       retryAfterMs: 0,
-    };
+    }));
     if (!rateDecision.allowed) {
       throw new MeterRateLimitedError(route.scopeKey, rateDecision.retryAfterMs);
     }
@@ -604,7 +672,7 @@ export class V3GatewayService {
       upstream = await this.upstream.call({
         upstreamBaseUrl: provider.upstreamBaseUrl,
         method: input.method,
-        path: input.path,
+        path: safePath,
         body: input.body,
       });
     } catch (err) {
@@ -625,8 +693,21 @@ export class V3GatewayService {
     // -----------------------------------------------------------------------
     // 2. Commit — settle against measured whole units; releases unused headroom.
     // -----------------------------------------------------------------------
-    const measuredQuantity = extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body);
-    const actualUnits = roundBillableUnits(measuredQuantity);
+    let actualUnits: number;
+    try {
+      actualUnits = roundBillableUnits(
+        extractMeasuredQuantity(rateCard.quantityExtractor, upstream.body),
+      );
+    } catch {
+      // The upstream answered with a body the route's extractor cannot read
+      // (an error body, a schema change, a non-object). We cannot measure
+      // the call, so we bill nothing: return the full hold and the degraded
+      // headroom, exactly as for an upstream failure. Without this the hold
+      // leaks and the agent's cap shrinks on every such call.
+      if (reservation) this.meter.release(reservation.id);
+      this.degraded?.rollback(admission?.holdId ?? null);
+      throw new UpstreamUnavailableError();
+    }
     if (actualUnits > upperBoundUnits) {
       if (reservation) this.meter.commit(reservation.id, upperBoundStroops);
       throw new PaidCallRequestError('measured usage exceeded the route admission maximum');
@@ -647,7 +728,7 @@ export class V3GatewayService {
       channelId: input.channelId,
       stateNonce: input.stateNonce,
       requestMethod: input.method,
-      requestPath: input.path,
+      requestPath: safePath,
       requestQuery: input.query,
     });
 
@@ -741,7 +822,7 @@ export class V3GatewayService {
   private getProviderOrThrow(providerId: string): ProviderRegistration {
     const provider = this.providers.getProvider(providerId);
     if (!provider) {
-      throw new PaidCallRequestError('provider not found');
+      throw new ProviderNotFoundError();
     }
     return provider;
   }

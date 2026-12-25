@@ -13,6 +13,17 @@ export interface DefaultRetryPolicy {
   maxDelayMs?: number;
   jitterRatio?: number;
   maxTotalDurationMs?: number;
+  /**
+   * Maximum total time (ms) the SDK will wait on cap-full admission
+   * rejections before giving up and raising a {@link CapExhaustedError}.
+   *
+   * During this window the SDK retries with the **same** idempotency key
+   * so no duplicate channel state is ever signed.
+   *
+   * Set to `0` to disable cap-full retries entirely.
+   * Defaults to `30_000` (30 s).
+   */
+  maxCapWaitMs?: number;
 }
 
 export interface RetryAttemptContext {
@@ -31,44 +42,37 @@ export class IdempotencyKeyReuseError extends Error {
   }
 }
 
+/**
+ * Raised when cumulative waiting on cap-full admission rejections exceeds
+ * {@link DefaultRetryPolicy.maxCapWaitMs}.
+ *
+ * The original {@link GatewaySdkError} with
+ * `code === 'GATEWAY_ADMISSION_CAP_FULL'` is available as `cause`.
+ */
+export class CapExhaustedError extends Error {
+  /** Total milliseconds spent waiting before giving up. */
+  readonly waitedMs: number;
+  /** The last cap-full error returned by the gateway. */
+  readonly cause: GatewaySdkError;
+
+  constructor(waitedMs: number, cause: GatewaySdkError) {
+    super(
+      `Gateway capacity remained full after waiting ${waitedMs} ms (maxCapWaitMs budget exhausted).`,
+    );
+    this.name = "CapExhaustedError";
+    this.waitedMs = waitedMs;
+    this.cause = cause;
+  }
+}
+
 const DEFAULT_POLICY: Required<DefaultRetryPolicy> = {
   maxAttempts: 4,
   baseDelayMs: 100,
   maxDelayMs: 2_000,
   jitterRatio: 0.2,
   maxTotalDurationMs: 10_000,
+  maxCapWaitMs: 30_000,
 };
-
-/**
- * Maximum wall-clock span a single logical call can occupy across all retries.
- *
- * A logical call is bounded by `maxTotalDurationMs` (the retry loop stops once
- * the next delay would push elapsed time past this budget) plus the duration of
- * the final in-flight attempt. The meter's idempotency-key TTL must exceed this
- * span so a retried call at the edge of the window is still deduplicated.
- *
- * See issue #1644: meter TTL must be >= this value plus a safety margin.
- */
-export const SDK_MAX_RETRY_SPAN_MS = DEFAULT_POLICY.maxTotalDurationMs;
-
-/**
- * Resolve the maximum retry span for a given policy. Mirrors the retry loop's
- * budget: the loop never sleeps past `maxTotalDurationMs`, so the span is the
- * configured total-duration budget.
- */
-export function resolveMaxRetrySpanMs(policy: DefaultRetryPolicy = {}): number {
-  return policy.maxTotalDurationMs ?? DEFAULT_POLICY.maxTotalDurationMs;
-}
-
-function computeJitteredDelay(
-  attempt: number,
-  policy: Required<DefaultRetryPolicy>,
-  randomValue: number,
-): number {
-  const base = Math.min(policy.baseDelayMs * 2 ** attempt, policy.maxDelayMs);
-  const jitter = base * policy.jitterRatio * randomValue;
-  return Math.round(base + jitter);
-}
 
 function resolveRetryDelay(error: unknown): number | null {
   if (error instanceof GatewaySdkError) {
@@ -77,6 +81,14 @@ function resolveRetryDelay(error: unknown): number | null {
     return null;
   }
   return null;
+}
+
+/** Returns true when this error is a cap-full admission rejection. */
+function isCapFullError(error: unknown): error is GatewaySdkError {
+  return (
+    error instanceof GatewaySdkError &&
+    error.code === "GATEWAY_ADMISSION_CAP_FULL"
+  );
 }
 
 export class LogicalCallManager {
@@ -113,6 +125,7 @@ export class LogicalCallManager {
   ): Promise<T> {
     const idempotencyKey = this.beginLogicalCall(options);
     const started = this.runtime.nowMs();
+    let capWaitedMs = 0;
     let lastError: unknown;
 
     for (let attempt = 0; attempt < this.policy.maxAttempts; attempt++) {
@@ -125,6 +138,30 @@ export class LogicalCallManager {
           break;
         }
 
+        // ── Cap-full admission path ───────────────────────────────────────
+        // The gateway is temporarily over capacity and has supplied a
+        // Retry-After hint.  We honour it up to maxCapWaitMs, then surface
+        // a typed CapExhaustedError so the caller can handle it distinctly.
+        // The idempotency key is NEVER refreshed here — the same key is
+        // reused across all cap-full retries to prevent duplicate charges.
+        if (isCapFullError(error)) {
+          if (this.policy.maxCapWaitMs === 0) {
+            // Caller opted out of cap-full retries.
+            throw new CapExhaustedError(0, error);
+          }
+
+          const delay = typeof error.retryAfterMs === "number" ? error.retryAfterMs : 1_000;
+
+          if (capWaitedMs + delay > this.policy.maxCapWaitMs) {
+            throw new CapExhaustedError(capWaitedMs, error);
+          }
+
+          await this.runtime.sleepMs(delay);
+          capWaitedMs += delay;
+          continue;
+        }
+
+        // ── Standard retryable path ───────────────────────────────────────
         let delay = resolveRetryDelay(error);
         if (delay === null) {
           break;

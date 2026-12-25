@@ -386,6 +386,7 @@ const ERROR_BY_CODE = {
   GATEWAY_SCOPE_DENIED: GatewayScopeDeniedError,
   GATEWAY_GRANT_EXPIRED: GatewayGrantExpiredError,
   GATEWAY_CAP_EXCEEDED: GatewayCapExceededError,
+  GATEWAY_ADMISSION_CAP_FULL: GatewayAdmissionCapFullError,
   GATEWAY_CHANNEL_EXHAUSTED: GatewayChannelExhaustedError,
   GATEWAY_METER_INSUFFICIENT: GatewayMeterInsufficientError,
   GATEWAY_RATE_LIMITED: GatewayRateLimitedError,
