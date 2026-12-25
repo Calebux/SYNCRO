@@ -8,6 +8,8 @@ import {
   UpstreamProvider,
 } from '../../services/v3/gateway-lifecycle';
 import {
+  NonceStore,
+  PROOF_FRESHNESS_WINDOW_MS,
   generatePaymentChallenge,
   parsePaymentProof,
   verifyPaymentProof,
@@ -42,8 +44,20 @@ export interface V3GatewayRouterDeps {
   providers?: ProviderDirectory;
 }
 
-/** Challenge shape the owning provider must sign to read its economics. */
+/**
+ * Challenge shape the owning provider must sign to read its economics:
+ * `syncro-provider-economics:<providerId>:<issuedAtMs>:<nonce>`. The timestamp
+ * bounds how long a captured signature is useful and the nonce makes each
+ * challenge single-use, so a leaked header pair cannot be replayed (#1976).
+ */
 const ECONOMICS_CHALLENGE_PREFIX = 'syncro-provider-economics:';
+
+/**
+ * Single-use ledger for economics challenges. A nonce is recorded only after
+ * its signature verifies, so the same signed challenge can never authorize a
+ * second read (#1976). Exported so tests can reset the process-wide state.
+ */
+export const economicsChallengeNonceStore = new NonceStore();
 
 /**
  * `targetPrice` must be a single, finite, positive number. `Number(x)` alone

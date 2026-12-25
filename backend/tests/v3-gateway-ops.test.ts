@@ -9,6 +9,7 @@ import {
   verifyPaymentProof,
   challengeNonceStore,
   defaultChannelStateStore,
+  PROOF_FRESHNESS_WINDOW_MS,
 } from '../src/services/v3/payment-challenge-service';
 import { spendCapService } from '../src/services/v3/spend-cap-service';
 import { unitEconomicsService } from '../src/services/v3/unit-economics-service';
@@ -22,6 +23,7 @@ describe('V3 Gateway & Ops Tests', () => {
 
   beforeEach(() => {
     challengeNonceStore.clear();
+    economicsChallengeNonceStore.clear();
     defaultChannelStateStore.clear();
     spendCapService.clear();
     unitEconomicsService.clear();
@@ -40,8 +42,13 @@ describe('V3 Gateway & Ops Tests', () => {
     app.use('/api/v3/gateway', createV3GatewayRouter(undefined, { providers: providerDirectory }));
   });
 
-  function signProviderChallenge(providerId: string): Record<string, string> {
-    const challenge = `syncro-provider-economics:${providerId}:test-nonce`;
+  function signProviderChallenge(
+    providerId: string,
+    options: { issuedAt?: number; nonce?: string } = {},
+  ): Record<string, string> {
+    const issuedAt = options.issuedAt ?? Date.now();
+    const nonce = options.nonce ?? crypto.randomUUID();
+    const challenge = `syncro-provider-economics:${providerId}:${issuedAt}:${nonce}`;
     const signature = Buffer.from(providerKeypair.sign(Buffer.from(challenge))).toString('base64');
     return {
       'x-syncro-provider-challenge': challenge,
@@ -366,12 +373,39 @@ describe('V3 Gateway & Ops Tests', () => {
     });
 
     it('rejects an invalid provider signature', async () => {
-      const challenge = 'syncro-provider-economics:provider_test:test-nonce';
+      const challenge = `syncro-provider-economics:provider_test:${Date.now()}:test-nonce`;
       const res = await request(app)
         .get('/api/v3/gateway/economics/provider_test?targetPrice=5')
         .set('x-syncro-provider-challenge', challenge)
         .set('x-syncro-provider-signature', Buffer.from('not-a-signature').toString('base64'));
       expect(res.status).toBe(403);
+    });
+
+    // ── Issue #1976: signed economics challenges must be fresh and single-use ─
+
+    it('rejects a validly-signed challenge that is older than the freshness window', async () => {
+      const stale = signProviderChallenge('provider_test', {
+        issuedAt: Date.now() - PROOF_FRESHNESS_WINDOW_MS - 60_000,
+      });
+
+      const res = await request(app)
+        .get('/api/v3/gateway/economics/provider_test?targetPrice=5')
+        .set(stale);
+      expect(res.status).toBe(403);
+    });
+
+    it('rejects replaying the same signed challenge a second time', async () => {
+      const headers = signProviderChallenge('provider_test');
+
+      const first = await request(app)
+        .get('/api/v3/gateway/economics/provider_test?targetPrice=5')
+        .set(headers);
+      expect(first.status).toBe(200);
+
+      const second = await request(app)
+        .get('/api/v3/gateway/economics/provider_test?targetPrice=5')
+        .set(headers);
+      expect(second.status).toBe(403);
     });
 
     it('rejects a non-numeric targetPrice with 400', async () => {
