@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import type { AutoTopUpConfig } from '@cascade/settlement';
+import type { AutoTopUpConfig } from './types.js';
 
 export interface ChannelClientOptions {
   autoTopUp?: AutoTopUpConfig;
