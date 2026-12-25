@@ -105,6 +105,43 @@ ChannelClient
   finalize(channelId: bigint, expectedSequence: bigint): Promise<ChannelView>
 ChannelScopeError   extends AuthError
 
+### V3 PAYMENTS API (`@syncro/sdk/v3`)
+
+GatewayClient
+  constructor(options: GatewayClientOptions)
+  logicalCallJson<T>(input, init?, logicalCallOptions?): Promise<T>
+
+LogicalCallManager
+  constructor(policy?: DefaultRetryPolicy, runtime?: RetryRuntime)
+  beginLogicalCall(options?: LogicalCallOptions): string
+  executeWithRetry<T>(operation, options?): Promise<T>
+
+IdempotencyKeyReuseError   extends Error
+CapExhaustedError          extends Error   — raised when maxCapWaitMs budget exhausted
+  .waitedMs: number
+  .cause: GatewaySdkError
+
+GatewaySdkError            — base class for all gateway typed errors
+GatewayAdmissionCapFullError  — code: GATEWAY_ADMISSION_CAP_FULL, retryable: true, supportsRetryAfter: true
+GatewayRateLimitedError    — code: GATEWAY_RATE_LIMITED, retryable: true
+GatewayUpstreamUnavailableError — code: GATEWAY_UPSTREAM_UNAVAILABLE, retryable: true
+GatewayMeterDegradedError  — code: GATEWAY_METER_DEGRADED, retryable: true
+GatewayInternalError       — code: GATEWAY_INTERNAL, retryable: true
+GatewayCapExceededError    — code: GATEWAY_CAP_EXCEEDED, retryable: false
+GatewayPaymentRequiredError, GatewayKeyMissingError, GatewayKeyInvalidError,
+GatewayKeyRevokedError, GatewayScopeDeniedError, GatewayGrantExpiredError,
+GatewayChannelExhaustedError, GatewayMeterInsufficientError,
+GatewayBadRequestError, GatewayUnauthorizedError
+
+createGatewayErrorFromCode(code, details?): GatewaySdkError
+createGatewayErrorFromHttpStatus(status, details?): GatewaySdkError | null
+getGatewayRetrySemantics(code): { retryable, supportsRetryAfter }
+isGatewayErrorCode(code): boolean
+
+DefaultRetryPolicy:
+  maxAttempts?, baseDelayMs?, maxDelayMs?, jitterRatio?, maxTotalDurationMs?
+  maxCapWaitMs?  — cap-full admission wait budget (ms, default 30 000; 0 = disabled)
+
 ### EXPERIMENTAL (namespaced — intentionally unstable)
 ## These exports are grouped under sdk/experimental and may change in any release.
 ## Do NOT depend on them in production code.

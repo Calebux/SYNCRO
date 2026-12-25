@@ -65,6 +65,16 @@
       "defaultMessage": "The credential spending cap has been exceeded."
     },
     {
+      "code": "GATEWAY_ADMISSION_CAP_FULL",
+      "className": "GatewayAdmissionCapFullError",
+      "httpStatus": 503,
+      "action": "wait",
+      "retryable": true,
+      "retryAfterSeconds": 1,
+      "supportsRetryAfterHeader": true,
+      "defaultMessage": "Gateway admission rejected: capacity is temporarily full. Retry after the indicated delay."
+    },
+    {
       "code": "GATEWAY_CHANNEL_EXHAUSTED",
       "className": "GatewayChannelExhaustedError",
       "httpStatus": 402,
