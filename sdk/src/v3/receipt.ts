@@ -1,4 +1,4 @@
-import { sign as signDetached, verify as verifySignature } from "node:crypto";
+import { createPublicKey, sign as signDetached, verify as verifySignature } from "node:crypto";
 
 export type ReceiptUnit = "second" | "minute" | "hour" | "request";
 
@@ -70,16 +70,48 @@ export function canonicalizeReceiptForSigning(receipt: IndependentReceipt): stri
   return JSON.stringify(payload);
 }
 
+type ParsedPublicKey = ReturnType<typeof createPublicKey>;
+
+export type ProviderKeyCache = Map<string, ParsedPublicKey>;
+
+export function createProviderKeyCache(): ProviderKeyCache {
+  return new Map<string, ParsedPublicKey>();
+}
+
+function getParsedPublicKey(
+  providerPublicKeyPem: string,
+  cache?: ProviderKeyCache,
+): ParsedPublicKey | null {
+  if (cache) {
+    const cached = cache.get(providerPublicKeyPem);
+    if (cached) {
+      return cached;
+    }
+  }
+  try {
+    const parsed = createPublicKey(providerPublicKeyPem);
+    cache?.set(providerPublicKeyPem, parsed);
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function verifyDetachedSignature(
   payload: string,
   signatureHex: string,
   providerPublicKeyPem: string,
+  cache?: ProviderKeyCache,
 ): boolean {
+  const key = getParsedPublicKey(providerPublicKeyPem, cache);
+  if (!key) {
+    return false;
+  }
   try {
     return verifySignature(
       null,
       Buffer.from(payload, "utf8"),
-      providerPublicKeyPem,
+      key,
       Buffer.from(signatureHex, "hex"),
     );
   } catch {
@@ -95,7 +127,10 @@ function deriveAmountMinor(receipt: IndependentReceipt): number | null {
   return Math.round(rate * receipt.quantity * receipt.exchangeRate);
 }
 
-export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
+export function verifyReceipt(
+  input: VerifyReceiptInput,
+  keyCache?: ProviderKeyCache,
+): VerifyReceiptResult {
   const { receipt, providerPublicKeyPem, expectedChannelId, expectedNonce } = input;
   const failures: ReceiptFailure[] = [];
 
@@ -139,7 +174,12 @@ export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
   }
 
   const payload = canonicalizeReceiptForSigning(receipt);
-  const signatureOk = verifyDetachedSignature(payload, receipt.signature, providerPublicKeyPem);
+  const signatureOk = verifyDetachedSignature(
+    payload,
+    receipt.signature,
+    providerPublicKeyPem,
+    keyCache,
+  );
   if (!signatureOk) {
     failures.push({
       check: "signature",
@@ -152,5 +192,72 @@ export function verifyReceipt(input: VerifyReceiptInput): VerifyReceiptResult {
     ok: failures.length === 0,
     derivedAmountMinor: derivedAmountMinor ?? undefined,
     failures,
+  };
+}
+
+export interface VerifyReceiptsBatchInput {
+  items: VerifyReceiptInput[];
+  /**
+   * Optional shared cache of parsed provider public keys. Reusing a cache across
+   * batches avoids re-parsing the same PEM for every receipt.
+   */
+  keyCache?: ProviderKeyCache;
+}
+
+export interface VerifyReceiptsBatchItemResult extends VerifyReceiptResult {
+  index: number;
+  receiptId: string;
+}
+
+export interface VerifyReceiptsBatchSummary {
+  total: number;
+  ok: number;
+  failed: number;
+  distinctProviderKeys: number;
+}
+
+export interface VerifyReceiptsBatchResult {
+  ok: boolean;
+  results: VerifyReceiptsBatchItemResult[];
+  summary: VerifyReceiptsBatchSummary;
+}
+
+function receiptIdFor(receipt: IndependentReceipt): string {
+  return `${receipt.providerId}:${receipt.channelId}:${receipt.nonce}`;
+}
+
+/**
+ * Verifies many receipts in one pass, parsing each distinct provider public key
+ * at most once. Budget: 10k receipts should complete well within 60 seconds on a
+ * typical CI runner (see docs/receipts.md).
+ */
+export function verifyReceiptsBatch(input: VerifyReceiptsBatchInput): VerifyReceiptsBatchResult {
+  const cache = input.keyCache ?? createProviderKeyCache();
+  const results: VerifyReceiptsBatchItemResult[] = [];
+  let okCount = 0;
+
+  for (let index = 0; index < input.items.length; index += 1) {
+    const item = input.items[index];
+    const result = verifyReceipt(item, cache);
+    if (result.ok) {
+      okCount += 1;
+    }
+    results.push({
+      index,
+      receiptId: receiptIdFor(item.receipt),
+      ...result,
+    });
+  }
+
+  const total = input.items.length;
+  return {
+    ok: okCount === total,
+    results,
+    summary: {
+      total,
+      ok: okCount,
+      failed: total - okCount,
+      distinctProviderKeys: cache.size,
+    },
   };
 }

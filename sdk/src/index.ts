@@ -45,6 +45,23 @@ export type {
 export {
   decodeReceiptHeader,
   verifyReceipt,
+  verifyReceipts,
+  exportReceiptBundle,
+  importReceiptBundle,
+  RECEIPT_BUNDLE_FORMAT_VERSION,
+  RECEIPT_BUNDLE_MANIFEST_FILENAME,
+  RECEIPT_BUNDLE_RECEIPTS_FILENAME,
+  DEFAULT_BATCH_VERIFY_TIME_BUDGET_MS,
+} from "./receipts.js";
+export type {
+  ReceiptVerificationResult,
+  BatchVerifyOptions,
+  BatchVerifyResult,
+  ReceiptBundleManifest,
+  ReceiptBundleTotals,
+  ReceiptBundleExportOptions,
+  ReceiptBundleImportOptions,
+  ImportedReceiptBundle,
 } from "./receipts.js";
 
 export {
@@ -120,6 +137,67 @@ export type {
   PaidReceipt,
   PaidReceiptPayload,
 } from "./types.js";
+
+// ─── Principal management (issue #1802) ──────────────────────────────────────
+export {
+  PrincipalClient,
+  AGENT_SCOPES,
+  validateAgentScope,
+} from "./principal/index.js";
+export type {
+  AgentScope,
+  AgentRegistrationInput,
+  RegisteredAgent,
+  AgentListOptions,
+  AgentListPage,
+  AgentCapInput,
+  AgentCapView,
+  AgentCapUsage,
+  PrincipalClientOptions,
+  PrincipalTransport,
+  RevokeAgentResult,
+} from "./principal/index.js";
+
+// ─── Provider management (issue #1803) ───────────────────────────────────────
+export {
+  ProviderClient,
+  ProviderAuthError,
+  ProviderRouteError,
+  ProviderRateCardError,
+  ProviderPayoutError,
+  mapProviderGatewayError,
+} from "./provider-client/index.js";
+export type {
+  ProviderClientOptions,
+  ProviderTransport,
+  ProviderCredentials,
+  ProviderRoute,
+  ProviderRouteInput,
+  ProviderRouteListOptions,
+  ProviderRoutePage,
+  ProviderRateCard,
+  ProviderRateCardInput,
+  ProviderRevenueQuery,
+  ProviderRevenueSummary,
+  ProviderPayout,
+  ProviderPayoutListOptions,
+  ProviderPayoutPage,
+} from "./provider-client/index.js";
+
+// ─── Agent sessions (issue #1808) ────────────────────────────────────────────
+export {
+  createAgentSession,
+  AgentSession,
+  SessionAuthError,
+  DEFAULT_SESSION_REFRESH_SKEW_MS,
+} from "./session/index.js";
+export type {
+  AgentSessionOptions,
+  AgentSessionSigner,
+  AgentSessionState,
+  AgentSessionToken,
+  AgentSessionTransport,
+} from "./session/index.js";
 
 // ─── Merkle receipt commitments (issue #1800) ────────────────────────────────
 export {
