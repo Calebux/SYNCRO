@@ -658,6 +658,9 @@ export class InMemoryProviderStore {
     if (input.quantityExtractor !== 'constant:1' && input.maxBillableUnits === undefined) {
       throw new Error('maxBillableUnits is required when quantity is measured after execution');
     }
+    // Validate the extractor grammar before persisting — a bad extractor would
+    // only surface on the first paid call otherwise (#1951).
+    parseQuantityExtractor(input.quantityExtractor);
     const duplicate = [...this.routes.values()].find(
       (route) => route.providerId === input.providerId && route.method === method && route.pathPattern === pattern,
     );
@@ -756,6 +759,8 @@ export class InMemoryProviderStore {
     if (!next.pathPattern || !next.method || !next.unit || !next.quantityExtractor) {
       throw new Error('route fields must not be empty');
     }
+    // Validate the extractor grammar before persisting (#1951).
+    parseQuantityExtractor(next.quantityExtractor);
 
     const duplicate = [...this.routes.values()].find(
       (route) =>

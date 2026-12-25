@@ -404,15 +404,37 @@ const upstreamCaller: UpstreamCaller = {
       body: body === undefined ? undefined : JSON.stringify(body),
     });
 
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
+    // Read the body exactly once — a consumed body stream cannot be read
+    // again, so the try/json + catch/text pattern is broken for any
+    // non-JSON upstream (#1952).
+    const rawContentType = response.headers?.get?.('content-type') ?? '';
+    // Normalise to the bare media type, no parameters (e.g. strip "; charset=utf-8").
+    const contentType = rawContentType.split(';')[0].trim().toLowerCase() || undefined;
+
+    let payload: unknown;
+    if (response.status === 204 || response.status === 304) {
+      // No-Content / Not-Modified: body is empty by spec; don't attempt to read it.
+      payload = null;
+    } else if (contentType?.includes('json')) {
+      // Read as text then parse so a malformed JSON body becomes a thrown
+      // SyntaxError rather than a "Body is unusable" error on a double-read.
+      const text = await response.text();
+      payload = text.length === 0 ? null : JSON.parse(text);
+    } else if (
+      contentType !== undefined &&
+      (contentType.startsWith('text/') || contentType === 'application/xml' || contentType === 'application/x-www-form-urlencoded')
+    ) {
       payload = await response.text();
+    } else {
+      // Binary or unknown — read into a Buffer so it passes through unchanged.
+      const ab = await response.arrayBuffer();
+      payload = Buffer.from(ab);
     }
+
     return {
       status: response.status,
       body: payload,
+      contentType,
     };
   },
 };
@@ -995,7 +1017,22 @@ router.post('/gateway/paid', async (req: Request, res: Response) => {
     if (result.meterDegraded) {
       res.setHeader('X-Meter-Degraded', '1');
     }
-    return res.status(result.upstream.status).json(result.upstream.body);
+    // Proxy the upstream body with the correct content-type (#1952).
+    // For JSON (or absent content-type, which is our own legacy), use res.json()
+    // so the envelope is serialised correctly. For everything else, send the
+    // raw body as-is so text, CSV, images, etc. reach the caller unchanged.
+    // 204/304 carry no body by spec — only send the status.
+    const ct = result.upstream.contentType;
+    if (result.upstream.status === 204 || result.upstream.status === 304) {
+      return res.status(result.upstream.status).end();
+    }
+    if (!ct || ct.includes('json')) {
+      return res.status(result.upstream.status).json(result.upstream.body);
+    }
+    return res
+      .status(result.upstream.status)
+      .type(ct)
+      .send(result.upstream.body as string | Buffer);
   } catch (error) {
     // Everything that reaches here is classified against the shared gateway
     // taxonomy (#1617): the client gets a stable `code`/status and the
