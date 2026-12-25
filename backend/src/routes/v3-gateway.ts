@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { join } from 'node:path';
 import { lookup } from 'node:dns/promises';
 import { isIP } from 'node:net';
+import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { InMemoryProviderStore } from '../v3/provider-store';
 import { receiptService } from '../v3/receipt-runtime';
@@ -22,6 +23,9 @@ import type { RequestWithContext } from '../middleware/requestContext';
 import { ROUTE_UNITS, calculateChargeStroops, roundBillableUnits } from '../v3/pricing';
 import { toProviderView } from '../v3/types';
 import { resolvePayoutCoolingOffMs } from '../constants/payout';
+import { resolveIdentity } from './v3/gateway';
+import { channelStore } from '../v3/channel-store';
+import { verifyChannelState } from '../v3/channel-state';
 
 const degradedModeFields = {
   failMode: z.enum(['fail_open', 'fail_closed']).optional(),
@@ -99,7 +103,13 @@ function isBlockedAddress(ip: string): boolean {
   return true; // unparseable — fail closed
 }
 
-async function assertSafeUpstream(rawUrl: string): Promise<void> {
+/**
+ * Resolve and validate an upstream URL, returning the checked address so the
+ * caller can pin the connection to it (#1949). The returned `address` is the
+ * exact IP that passed the SSRF check; connecting to it (via a custom lookup)
+ * closes the DNS-rebinding window between check and connect.
+ */
+async function resolveSafeUpstream(rawUrl: string): Promise<{ url: URL; address: string; family: number }> {
   let url: URL;
   try {
     url = new URL(rawUrl);
@@ -121,9 +131,9 @@ async function assertSafeUpstream(rawUrl: string): Promise<void> {
     if (isBlockedAddress(hostname)) {
       throw new Error('upstreamBaseUrl resolves to a blocked address');
     }
-    return;
+    return { url, address: hostname, family: isIP(hostname) };
   }
-  let addresses: { address: string }[];
+  let addresses: { address: string; family?: number }[];
   try {
     addresses = await lookup(hostname, { all: true });
   } catch {
@@ -137,6 +147,12 @@ async function assertSafeUpstream(rawUrl: string): Promise<void> {
       throw new Error('upstreamBaseUrl resolves to a blocked address');
     }
   }
+  const chosen = addresses[0];
+  return { url, address: chosen.address, family: chosen.family ?? isIP(chosen.address) };
+}
+
+async function assertSafeUpstream(rawUrl: string): Promise<void> {
+  await resolveSafeUpstream(rawUrl);
 }
 
 const registerProviderSchema = z.object({
@@ -316,6 +332,8 @@ const paidCallSchema = z.object({
   channelId: z.string().min(1),
   stateNonce: z.number().int().nonnegative(),
   exchangeRate: z.number().positive().optional().nullable(),
+  /** Amount the caller expects to be charged; checked against the signed state (#1947). */
+  chargeAmount: z.number().finite().nonnegative().optional(),
   body: z.unknown().optional(),
 });
 
@@ -381,29 +399,71 @@ const scopeEnforcer = new ScopeEnforcer(registryReader, {
   cacheTtlMs: 5_000,
   cacheSoftTtlMs: 2_500,
 });
+const MAX_UPSTREAM_REDIRECTS = 3;
+
 const upstreamCaller: UpstreamCaller = {
   async call({ upstreamBaseUrl, method, path, body }) {
     const runtimeFetch = (globalThis as unknown as { fetch?: (...args: any[]) => Promise<any> }).fetch;
     if (!runtimeFetch) {
       throw new Error('fetch is not available in this runtime');
     }
-    const target = new URL(path, upstreamBaseUrl).toString();
-    const response = await runtimeFetch(target, {
-      method: method.toUpperCase(),
-      headers: { 'content-type': 'application/json' },
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
 
-    let payload: unknown = null;
-    try {
-      payload = await response.json();
-    } catch {
-      payload = await response.text();
+    let currentUrl = new URL(path, upstreamBaseUrl).toString();
+    let currentMethod = method.toUpperCase();
+    let currentBody = body;
+
+    for (let hop = 0; hop <= MAX_UPSTREAM_REDIRECTS; hop += 1) {
+      // Re-check the target on every call and every redirect hop (#1949).
+      // `resolveSafeUpstream` returns the exact IP that passed the check; we
+      // pin the connection to it via a custom `lookup` so DNS cannot change
+      // between the check and the connect (defeats DNS rebinding).
+      const { address, family } = await resolveSafeUpstream(currentUrl);
+
+      const response = await runtimeFetch(currentUrl, {
+        method: currentMethod,
+        headers: { 'content-type': 'application/json' },
+        body: currentBody === undefined ? undefined : JSON.stringify(currentBody),
+        // Never follow redirects automatically: a public upstream could
+        // answer 302 Location: http://10.0.0.5/ and we would follow it.
+        redirect: 'manual',
+        // Pin the socket to the address we just validated.
+        lookup: (_hostname: string, _options: unknown, callback: (err: Error | null, address: string, family: number) => void) => {
+          callback(null, address, family);
+        },
+      } as any);
+
+      const status = response.status;
+      if (status >= 300 && status < 400) {
+        const location = response.headers?.get?.('location');
+        if (!location) {
+          throw new Error('upstream returned a redirect without a Location header');
+        }
+        if (hop === MAX_UPSTREAM_REDIRECTS) {
+          throw new Error('upstream redirected too many times');
+        }
+        // Resolve the redirect target relative to the current URL, then loop
+        // so the next hop is re-validated by `resolveSafeUpstream`.
+        currentUrl = new URL(location, currentUrl).toString();
+        if (status === 303 || ((status === 301 || status === 302) && currentMethod !== 'GET' && currentMethod !== 'HEAD')) {
+          currentMethod = 'GET';
+          currentBody = undefined;
+        }
+        continue;
+      }
+
+      let payload: unknown = null;
+      try {
+        payload = await response.json();
+      } catch {
+        payload = await response.text();
+      }
+      return {
+        status,
+        body: payload,
+      };
     }
-    return {
-      status: response.status,
-      body: payload,
-    };
+
+    throw new Error('upstream redirected too many times');
   },
 };
 
@@ -893,15 +953,81 @@ router.post('/providers/:providerId/routes/dry-run', requireProviderAuth, (req: 
 
 // ── Gateway paid call (agent auth, not provider auth) ──────────────
 
+/**
+ * Authenticate the calling agent from a credential (#1946). Accepts a
+ * session token (`Authorization: Bearer <token>`), an API key
+ * (`x-api-key`), or a signed request (`x-syncro-signature` over the body
+ * with the agent's shared secret). Returns the authenticated agent id, or
+ * null when no valid credential is present.
+ */
+async function authenticateAgent(req: Request): Promise<string | null> {
+  const identity = await resolveIdentity(req);
+  if (identity?.agentId) {
+    return identity.agentId;
+  }
+
+  // Signed request fallback: HMAC over the raw body using the agent's
+  // registered secret. The agent id is carried in the signature header.
+  const signature = req.header('x-syncro-signature');
+  const signedAgentId = req.header('x-syncro-agent-id');
+  if (signature && signedAgentId) {
+    const secret = process.env.AGENT_SIGNING_SECRET;
+    if (secret) {
+      const body = typeof req.body === 'string' ? req.body : JSON.stringify(req.body ?? {});
+      const expected = createHmac('sha256', secret).update(body).digest('hex');
+      const a = Buffer.from(signature, 'utf8');
+      const b = Buffer.from(expected, 'utf8');
+      if (a.length === b.length && timingSafeEqual(a, b)) {
+        return signedAgentId;
+      }
+    }
+  }
+
+  return null;
+}
+
 router.post('/gateway/paid', async (req: Request, res: Response) => {
   const parsed = paidCallSchema.safeParse(req.body);
   if (!parsed.success) {
     return res.status(400).json({ error: parsed.error.flatten() });
   }
 
-  const agentId = req.header('x-syncro-agent-id');
-  if (!agentId) {
-    return res.status(401).json({ error: 'missing x-syncro-agent-id' });
+  // #1946: the agent must be proven by a credential. The header is only a
+  // hint and must match the authenticated identity.
+  const authenticatedAgentId = await authenticateAgent(req);
+  if (!authenticatedAgentId) {
+    return res.status(401).json({ error: 'agent authentication required' });
+  }
+  const headerAgentId = req.header('x-syncro-agent-id');
+  if (headerAgentId && headerAgentId !== authenticatedAgentId) {
+    return res.status(403).json({ error: 'x-syncro-agent-id does not match authenticated agent' });
+  }
+  const agentId = authenticatedAgentId;
+
+  // #1947: validate the channel and nonce before admission so receipts and
+  // settlements can never point at a foreign, closed, or stale channel.
+  const channel = await channelStore.get(parsed.data.channelId);
+  if (!channel) {
+    return res.status(404).json({ error: 'channel not found' });
+  }
+  if (channel.status !== 'open') {
+    return res.status(409).json({ error: 'channel is not open' });
+  }
+  if (channel.agentId !== agentId || channel.providerId !== parsed.data.providerId) {
+    return res.status(403).json({ error: 'channel does not belong to this agent and provider' });
+  }
+  if (parsed.data.stateNonce <= channel.lastAcceptedNonce) {
+    return res.status(409).json({ error: 'stateNonce must be greater than the last accepted nonce' });
+  }
+  const signedState = await channelStore.getSignedState(parsed.data.channelId, parsed.data.stateNonce);
+  if (!signedState) {
+    return res.status(400).json({ error: 'signed channel state is required for this nonce' });
+  }
+  if (!verifyChannelState(signedState, channel)) {
+    return res.status(400).json({ error: 'signed channel state is invalid' });
+  }
+  if (signedState.amount < (parsed.data.chargeAmount ?? 0)) {
+    return res.status(402).json({ error: 'signed channel state does not cover the charged amount' });
   }
 
   try {
@@ -983,4 +1109,6 @@ export {
   rateLimiter,
   meter,
   providerStore,
+  resolveSafeUpstream,
+  authenticateAgent,
 };

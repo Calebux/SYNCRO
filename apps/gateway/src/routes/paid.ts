@@ -3,8 +3,74 @@ import { randomUUID } from 'node:crypto';
 import { reserve, commit, release, type Reservation } from '../billing/reservations.js';
 import { callUpstream } from '../upstream/client.js';
 import { logger } from '../logger.js';
+import { loadChannel } from '../channels/store.js';
+import { verifyChannelState } from '../channels/state.js';
 
 export const paidRouter = Router();
+
+type ChannelValidationError =
+  | 'unknown_channel'
+  | 'closed_channel'
+  | 'foreign_channel'
+  | 'stale_nonce'
+  | 'missing_channel_state'
+  | 'insufficient_channel_state';
+
+/**
+ * Validate the channelId / stateNonce carried on a paid call before any
+ * reservation is made. Returns an error code when the call must be rejected.
+ */
+async function validateChannelCall(body: any): Promise<ChannelValidationError | null> {
+  const channelId = body?.channelId;
+  const stateNonce = body?.stateNonce;
+
+  if (typeof channelId !== 'string' || channelId.length === 0) {
+    return 'unknown_channel';
+  }
+  if (typeof stateNonce !== 'number' || !Number.isFinite(stateNonce)) {
+    return 'stale_nonce';
+  }
+
+  const channel = await loadChannel(channelId);
+  if (!channel) {
+    return 'unknown_channel';
+  }
+  if (channel.status !== 'open') {
+    return 'closed_channel';
+  }
+
+  const agent = body?.agent ?? body?.agentId;
+  const provider = body?.provider ?? body?.providerId;
+  if (
+    !agent ||
+    !provider ||
+    channel.agent !== agent ||
+    channel.provider !== provider
+  ) {
+    return 'foreign_channel';
+  }
+
+  if (stateNonce <= channel.lastAcceptedNonce) {
+    return 'stale_nonce';
+  }
+
+  const signedState = body?.channelState ?? body?.signedState;
+  if (!signedState) {
+    return 'missing_channel_state';
+  }
+
+  const verified = await verifyChannelState(channel, signedState, stateNonce);
+  if (!verified) {
+    return 'missing_channel_state';
+  }
+
+  const chargedAmount = body?.amount ?? body?.maxAmount ?? 0;
+  if (verified.amount < chargedAmount) {
+    return 'insufficient_channel_state';
+  }
+
+  return null;
+}
 
 /**
  * Billing policy applied when a consumer disconnects mid-request.
@@ -28,6 +94,14 @@ function resolveOnDisconnect(
 
 paidRouter.post('/v1/paid', async (req: Request, res: Response) => {
   const requestId = randomUUID();
+
+  const channelError = await validateChannelCall(req.body);
+  if (channelError) {
+    logger.warn({ requestId, channelError }, 'rejected paid call: invalid channel state');
+    res.status(400).json({ error: channelError });
+    return;
+  }
+
   const reservation = await reserve(req.body, requestId);
 
   const controller = new AbortController();
