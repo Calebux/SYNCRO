@@ -510,6 +510,7 @@ describe('v3 gateway routes', () => {
         .send({ signature: secondSignature })
         .expect(200);
     });
+  });
 
   // ── Payout address change security (#1610) ────────────────
 
