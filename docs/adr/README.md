@@ -61,6 +61,7 @@ When a new decision replaces an existing ADR:
 | [ADR-018](./ADR-018-defer-zk-payment-proofs-from-v3.md) | Defer ZK Payment Proofs from v3 and Remove the SDK ZK Export | Accepted | 2026-09-30 |
 | [ADR-019](./ADR-019-multi-protocol-http-402-negotiation.md) | Multi-Protocol HTTP 402 Payment Negotiation | Proposed | 2026-11-23 |
 | [ADR-020](./ADR-020-upgrade-policy-for-settlement-contracts.md) | Upgrade Path and Versioning for the Settlement Contracts | Proposed | 2026-09-28 |
+| [ADR-021](./ADR-021-channel-affinity-and-regional-metering.md) | Channel Affinity and Regional Metering Topology | Accepted | 2026-12-17 |
 
 ---
 
