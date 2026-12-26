@@ -57,7 +57,7 @@ function requestHash(method: string, path: string, query: Record<string, unknown
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function payloadMessage(payload: PaidReceiptPayload): string {
+function payloadMessage(payload: PaidReceiptPayload | RefundReceiptPayload): string {
   return stableStringify(payload);
 }
 

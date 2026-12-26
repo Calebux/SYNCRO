@@ -158,6 +158,7 @@ export type SettlementStatus = 'settled' | 'unsettled' | 'in_dispute';
 export interface ProviderSettlement {
   settlementId: string;
   providerId: string;
+  /** Agent that made the paid call; optional for settlements recorded before attribution was added. */
   agentId?: string;
   originalReceiptId?: string;
   refundId?: string;
@@ -175,8 +176,6 @@ export interface ProviderSettlement {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
-  /** Agent that made the paid call; optional for settlements recorded before attribution was added. */
-  agentId?: string;
 }
 
 /** Three buckets, kept separate. There is no combined total. */

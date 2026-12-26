@@ -104,7 +104,6 @@ export interface RecordSettlementInput {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
-  agentId?: string;
 }
 
 /** Input for creating a pending payout address change (requires verified challenge). */
