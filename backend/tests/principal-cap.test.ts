@@ -31,9 +31,13 @@ describe('PrincipalAggregateCap', () => {
     cap.setDailyLimit('principal-1', 1);
 
     const results = await Promise.all(
-      Array.from({ length: 100 }, async () =>
-        cap.reserve('principal-1', 0.02),
-      ),
+      Array.from({ length: 100 }, async () => {
+        try {
+          return cap.reserve('principal-1', 0.02);
+        } catch {
+          return null; // over the cap: reserve throws PrincipalCapError
+        }
+      }),
     );
 
     const accepted = results.filter(

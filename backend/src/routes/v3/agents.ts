@@ -88,7 +88,7 @@ export function createAgentConsoleRouter(
       }
     } catch(error) { return sendError(res,error); }
   });
-  router.get('/principal-budget', requireSession, async (req, res) => {
+  router.get('/principal-budget', requireSession, async (req: PrincipalRequest, res) => {
   try {
     return res.json({
       data: await service.getPrincipalBudget(req.principalPublicKey!),
@@ -115,4 +115,6 @@ export function createAgentConsoleRouter(
     return sendError(res, error);
   }
 });
+  return router;
+}
 export default createAgentConsoleRouter();

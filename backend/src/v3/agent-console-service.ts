@@ -265,15 +265,15 @@ export class AgentConsoleService {
   private readonly store: AgentConsoleStore;
   private readonly chainRegistry: AgentChainRegistry;
   private readonly principalCaps: PrincipalAggregateCap;
-private readonly principalCapRepository?: SupabasePrincipalCapRepository;
-deps?: {
-  store?: AgentConsoleStore;
-  chainRegistry?: AgentChainRegistry;
-  principalCapRepository?: SupabasePrincipalCapRepository;
-) },
+  private readonly principalCapRepository?: SupabasePrincipalCapRepository;
+
   constructor(
     private readonly now: () => number = () => Date.now(),
-    deps?: { store?: AgentConsoleStore; chainRegistry?: AgentChainRegistry },
+    deps?: {
+      store?: AgentConsoleStore;
+      chainRegistry?: AgentChainRegistry;
+      principalCapRepository?: SupabasePrincipalCapRepository;
+    },
   ) {
     this.store = deps?.store ?? new InMemoryAgentConsoleStore();
     this.chainRegistry =
@@ -286,7 +286,7 @@ deps?: {
         },
       } satisfies AgentChainRegistry);
     this.principalCaps = new PrincipalAggregateCap(this.now);
-this.principalCapRepository = deps?.principalCapRepository;
+    this.principalCapRepository = deps?.principalCapRepository;
     this.restore();
   }
 
