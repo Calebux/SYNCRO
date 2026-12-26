@@ -23,6 +23,8 @@ import type { RequestWithContext } from '../middleware/requestContext';
 import { ROUTE_UNITS, calculateChargeStroops, roundBillableUnits } from '../v3/pricing';
 import { toProviderView } from '../v3/types';
 import { resolvePayoutCoolingOffMs } from '../constants/payout';
+import { createDirectoryRouter } from './directory';
+import { DirectoryService } from '../v3/directory-service';
 
 const degradedModeFields = {
   failMode: z.enum(['fail_open', 'fail_closed']).optional(),
@@ -378,6 +380,7 @@ const rateLimitPolicySchema = z
 
 const registryReader = new InMemoryAgentRegistryReader();
 const providerStore = new InMemoryProviderStore();
+const directoryService = new DirectoryService(providerStore);
 const scopeEnforcer = new ScopeEnforcer(registryReader);
 const upstreamCaller: UpstreamCaller = {
   async call({ upstreamBaseUrl, method, path, body }) {
@@ -515,6 +518,11 @@ const service = new V3GatewayService(
 );
 
 const router = Router();
+
+// Public provider discovery is backed by the same store as the provider and
+// gateway routes. Provider opt-in remains authenticated inside the directory
+// router; list and detail reads are intentionally public.
+router.use('/directory', createDirectoryRouter(directoryService, requireProviderAuth));
 
 // Provider auth middleware applied to all :providerId routes below.
 // POST /providers (registration) is intentionally excluded — providers
