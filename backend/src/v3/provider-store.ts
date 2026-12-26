@@ -655,14 +655,14 @@ export class InMemoryProviderStore {
     if (!ROUTE_UNITS.includes(input.unit)) {
       throw new Error(`unit must be one of: ${ROUTE_UNITS.join(', ')}`);
     }
+    // Validate the extractor grammar before persisting — a bad extractor would
+    // only surface on the first paid call otherwise (#1951).
+    parseQuantityExtractor(input.quantityExtractor);
     const maxBillableUnits = input.maxBillableUnits ?? 1;
     assertPositiveSafeInteger(maxBillableUnits, 'maxBillableUnits');
     if (input.quantityExtractor !== 'constant:1' && input.maxBillableUnits === undefined) {
       throw new Error('maxBillableUnits is required when quantity is measured after execution');
     }
-    // Validate the extractor grammar before persisting — a bad extractor would
-    // only surface on the first paid call otherwise (#1951).
-    parseQuantityExtractor(input.quantityExtractor);
     const duplicate = [...this.routes.values()].find(
       (route) => route.providerId === input.providerId && route.method === method && route.pathPattern === pattern,
     );
@@ -755,14 +755,14 @@ export class InMemoryProviderStore {
     validatePricingSchedule({ freeUnits: next.freeUnits, tiers: next.tiers }, next.priceStroops);
     assertPositiveSafeInteger(next.maxBillableUnits, 'maxBillableUnits');
     if (!ROUTE_UNITS.includes(next.unit)) throw new Error(`unit must be one of: ${ROUTE_UNITS.join(', ')}`);
+    // Validate the extractor grammar before persisting (#1951).
+    parseQuantityExtractor(next.quantityExtractor);
     if (next.quantityExtractor !== 'constant:1' && patch.maxBillableUnits === undefined && existing.maxBillableUnits === 1) {
       throw new Error('maxBillableUnits is required when quantity is measured after execution');
     }
     if (!next.pathPattern || !next.method || !next.unit || !next.quantityExtractor) {
       throw new Error('route fields must not be empty');
     }
-    // Validate the extractor grammar before persisting (#1951).
-    parseQuantityExtractor(next.quantityExtractor);
 
     const duplicate = [...this.routes.values()].find(
       (route) =>
