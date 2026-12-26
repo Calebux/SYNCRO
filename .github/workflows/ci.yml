@@ -239,8 +239,6 @@ jobs:
           path: ${{ matrix.package }}/test-results/${{ matrix.package }}-ci-retry-report.md
           if-no-files-found: ignore
           retention-days: 7
-          if-no-files-found: warn
-          retention-days: 7
 
   # ──────────────────────────────────────────────
   # Test v3 Packages — metering & settlement have their own vitest suites
