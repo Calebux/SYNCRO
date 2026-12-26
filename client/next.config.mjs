@@ -85,27 +85,6 @@ const nextConfig = {
           },
         ],
       },
-      {
-        source: '/.well-known/security.txt',
-        headers: [
-          {
-            key: 'Content-Type',
-            value: 'text/plain; charset=utf-8',
-          },
-          {
-            key: 'Cache-Control',
-            value: 'public, max-age=3600',
-          },
-        ],
-      },
-    ];
-  },
-  async rewrites() {
-    return [
-      {
-        source: '/.well-known/security.txt',
-        destination: '/security.txt',
-      },
     ];
   },
 }
