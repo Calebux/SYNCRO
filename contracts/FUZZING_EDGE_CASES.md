@@ -53,6 +53,7 @@ and mirrored in `fuzz.rs`.
 | Top-up sequence | `balance_a + balance_b` conserved | `fuzz_top_up_balance_conservation` |
 | Close → finalize after dispute window | State transitions `Open → Closing → Closed` | `fuzz_close_state_transitions` |
 | State submit with valid sequence | Sequence monotonically increases | `fuzz_state_transition_sequence_monotonic` |
+| Full lifecycle (top-up, submit, close, dispute, finalize) | `balance_a + balance_b == total_escrow` conserved, non-negative balances | `fuzz_full_lifecycle_conserves_balance` |
 
 ## Notes
 

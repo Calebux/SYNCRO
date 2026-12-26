@@ -19,6 +19,7 @@ what remains.
 | **I-C1** | After open / top-up / close, `balance_a + balance_b` equals cumulative deposits; finalize pays those balances and leaves contract escrow at zero | `invariants::invariant_funds_conserved_through_lifecycle` |
 | **I-C2** | Watchtower cannot redirect channel principal; at most the reserved bounty | `adversarial::over_withdrawal_via_negative_watchtower_state_rejected` |
 | **I-C3** | Random top-up / state sequences keep `balance_a + balance_b == deposited` and non-negative balances | `fuzz::fuzz_operation_sequence_conserves_balance`, `fuzz::fuzz_top_up_balance_conservation` |
+| **I-C4** | Every state-writing entrypoint (`submit_state`, `initiate_close`, `dispute`, `watchtower_submit`) rejects negative balances or sums that don't match `total_escrow` | `test::submit_state_rejects_negative_balance_a`, `test::submit_state_rejects_negative_balance_b`, `test::submit_state_rejects_balances_not_summing_to_escrow`, `test::initiate_close_rejects_negative_balance_a`, `test::initiate_close_rejects_balances_not_summing_to_escrow`, `test::dispute_rejects_negative_balance_a`, `test::dispute_rejects_balances_not_summing_to_escrow`, `test::watchtower_submit_rejects_balances_not_summing_to_escrow` |
 
 **Notes**
 
