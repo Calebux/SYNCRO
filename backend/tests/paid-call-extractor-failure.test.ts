@@ -78,6 +78,7 @@ describe('processPaidCall when the quantity extractor cannot read the upstream b
         body: {},
         query: {},
         agentId: AGENT,
+        fxRateQuote: { rate: 1, source: 'none', observedAt: '2026-01-01T00:00:00.000Z' },
         channelId: 'channel-1',
         stateNonce: 1,
       });

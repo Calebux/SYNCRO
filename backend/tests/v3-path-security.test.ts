@@ -201,6 +201,7 @@ describe('V3GatewayService.processPaidCall path validation (#1950)', () => {
           body: {},
           query: {},
           agentId,
+          fxRateQuote: { rate: 1, source: 'none', observedAt: '2026-01-01T00:00:00.000Z' },
           channelId,
           stateNonce: 1,
         }),
@@ -218,6 +219,7 @@ describe('V3GatewayService.processPaidCall path validation (#1950)', () => {
       body: {},
       query: {},
       agentId,
+      fxRateQuote: { rate: 1, source: 'none', observedAt: '2026-01-01T00:00:00.000Z' },
       channelId,
       stateNonce: 2,
     });

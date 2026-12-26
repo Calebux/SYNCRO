@@ -335,13 +335,18 @@ const paidCallSchema = z.object({
 /**
  * Default FX boundary used when no provider is injected. Reads the rate from
  * the gateway's own configuration (rate card / FX oracle), never from the
- * request. Fails closed if no rate is configured.
+ * request. Fails closed if the configured rate is invalid.
  */
 const defaultFxRateProvider: FxRateProvider = () => {
   const raw = process.env.GATEWAY_FX_RATE;
-  const rate = raw === undefined ? NaN : Number(raw);
+  if (raw === undefined || raw === '') {
+    // No FX configured: charges are in the channel's own unit, so the
+    // receipt records that no conversion was applied.
+    return { rate: 1, source: 'none', observedAt: new Date().toISOString() };
+  }
+  const rate = Number(raw);
   if (!Number.isFinite(rate) || rate <= 0) {
-    throw new Error('gateway FX rate is not configured');
+    throw new Error('gateway FX rate is misconfigured');
   }
   return {
     rate,
@@ -1029,9 +1034,9 @@ router.post('/gateway/paid', async (req: Request, res: Response) => {
 
   let fxRateQuote: FxRateQuote;
   try {
-    fxRateQuote = defaultFxRateProvider();
+    fxRateQuote = await defaultFxRateProvider();
   } catch {
-    return res.status(500).json({ error: 'gateway FX rate is not configured' });
+    return res.status(500).json({ error: 'gateway FX rate is misconfigured' });
   }
 
   try {

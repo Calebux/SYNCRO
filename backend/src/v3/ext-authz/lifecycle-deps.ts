@@ -188,7 +188,7 @@ export function createLifecycleExtAuthzDeps(): ExtAuthzDeps {
         quantity: m.units,
         amount: m.amount,
         rateCardVersion: 'v1',
-        exchangeRate: null,
+        fxRateQuote: { rate: 1, source: 'none', observedAt: new Date().toISOString() },
         channelId: call.channelId,
         stateNonce: call.stateNonce,
         requestMethod: call.requestMethod,
