@@ -26,6 +26,7 @@ const crypto = require('crypto');
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const SDK_ROOT  = path.resolve(__dirname, '..');
 const OUTPUT_DIR = path.join(SDK_ROOT, 'src', 'generated');
+const DEPLOYMENTS_DIR = path.join(REPO_ROOT, 'deployments');
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Shared interfaces fallback (no WASM required)
@@ -286,6 +287,60 @@ function generateTransactionBuilders(functions, bindingsHash, source) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// Deployment manifest pinning (issue #1809)
+// ─────────────────────────────────────────────────────────────────────────────
+
+const MANIFEST_NETWORKS = ['testnet', 'mainnet'];
+
+/**
+ * Load the deployment manifest for a network from `deployments/<network>.json`.
+ * Returns null when the file does not exist so that partial checkouts still
+ * generate bindings.
+ */
+function loadDeploymentManifest(network) {
+  const manifestPath = path.join(DEPLOYMENTS_DIR, `${network}.json`);
+  if (!fs.existsSync(manifestPath)) return null;
+  const raw = fs.readFileSync(manifestPath, 'utf8');
+  try {
+    return JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid deployment manifest JSON at ${manifestPath}: ${err.message}`);
+  }
+}
+
+/**
+ * Compute a deterministic hash of the pinned manifests so that a change to a
+ * deployment manifest is detectable at build-time and at runtime.
+ */
+function computeManifestHash(manifests) {
+  const canonical = JSON.stringify(manifests, Object.keys(manifests).sort());
+  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 16);
+}
+
+function generatePinnedManifests(manifests, manifestHash) {
+  const lines = [
+    '/**',
+    ' * AUTO-GENERATED — do not edit manually.',
+    ' * Source: deployments/<network>.json',
+    ` * Manifest hash: ${manifestHash}`,
+    ' * Run: npm run generate:contracts -w sdk',
+    ' *',
+    ' * Pinned network deployment manifests bundled with this SDK release.',
+    ' * Use `resolveDeploymentManifest(network)` from `deployment-manifest.ts`',
+    ' * to resolve contract IDs for a network.',
+    ' */',
+    '',
+    `export const PINNED_MANIFEST_HASH = ${JSON.stringify(manifestHash)};`,
+    '',
+    `export const PINNED_DEPLOYMENT_MANIFESTS = ${JSON.stringify(manifests, null, 2)} as const;`,
+    '',
+    'export type PinnedNetwork = keyof typeof PINNED_DEPLOYMENT_MANIFESTS;',
+    '',
+  ];
+  return lines.join('\n');
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
 // Stale-check mode (used by CI)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -297,6 +352,17 @@ function readCommittedHash() {
   if (!fs.existsSync(contractsTs)) return null;
   const source = fs.readFileSync(contractsTs, 'utf8');
   const m = source.match(/Bindings hash:\s*([a-f0-9]{16})/);
+  return m ? m[1] : null;
+}
+
+/**
+ * Extract the stored manifest hash from the committed pinned-manifests.ts file.
+ */
+function readCommittedManifestHash() {
+  const manifestsTs = path.join(OUTPUT_DIR, 'pinned-manifests.ts');
+  if (!fs.existsSync(manifestsTs)) return null;
+  const source = fs.readFileSync(manifestsTs, 'utf8');
+  const m = source.match(/Manifest hash:\s*([a-f0-9]{16})/);
   return m ? m[1] : null;
 }
 
@@ -333,6 +399,18 @@ async function main() {
 
   const bindingsHash = computeBindingsHash(functions);
 
+  // Load pinned deployment manifests for each supported network.
+  const manifests = {};
+  for (const network of MANIFEST_NETWORKS) {
+    const manifest = loadDeploymentManifest(network);
+    if (manifest) {
+      manifests[network] = manifest;
+    } else {
+      console.warn(`WARN: No deployment manifest found at deployments/${network}.json`);
+    }
+  }
+  const manifestHash = computeManifestHash(manifests);
+
   if (checkOnly) {
     const committed = readCommittedHash();
     if (committed === null) {
@@ -355,7 +433,24 @@ async function main() {
       console.error('Then commit the updated files in sdk/src/generated/.');
       process.exit(1);
     }
+    const committedManifest = readCommittedManifestHash();
+    if (committedManifest !== manifestHash) {
+      console.error('');
+      console.error('Pinned deployment manifests are STALE');
+      console.error('──────────────────────────────────────────────────────────');
+      console.error(`  Committed hash : ${committedManifest ?? '(missing)'}`);
+      console.error(`  Fresh hash     : ${manifestHash}`);
+      console.error('');
+      console.error('The deployment manifests changed but the pinned manifests were not');
+      console.error('regenerated.  Run:');
+      console.error('');
+      console.error('  npm run generate:contracts -w sdk');
+      console.error('');
+      console.error('Then commit the updated files in sdk/src/generated/.');
+      process.exit(1);
+    }
     console.log(`Bindings are UP TO DATE (hash: ${bindingsHash})`);
+    console.log(`Pinned manifests are UP TO DATE (hash: ${manifestHash})`);
     return;
   }
 
@@ -370,17 +465,23 @@ async function main() {
     generateTransactionBuilders(functions, bindingsHash, source),
   );
   fs.writeFileSync(
+    path.join(OUTPUT_DIR, 'pinned-manifests.ts'),
+    generatePinnedManifests(manifests, manifestHash),
+  );
+  fs.writeFileSync(
     path.join(OUTPUT_DIR, 'index.ts'),
     [
       `/** AUTO-GENERATED barrel export — Bindings hash: ${bindingsHash} */`,
       "export * from './contracts.js';",
       "export * from './transaction-builders.js';",
+      "export * from './pinned-manifests.js';",
       '',
     ].join('\n'),
   );
 
   console.log(`Generated ${functions.length} contract methods in ${OUTPUT_DIR}`);
   console.log(`Bindings hash: ${bindingsHash}`);
+  console.log(`Pinned manifests hash: ${manifestHash}`);
 }
 
 main().catch((err) => {
