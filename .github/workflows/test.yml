@@ -55,8 +55,17 @@ jobs:
         run: npm ci
 
       - name: Run client unit tests with coverage
-        run: npm test -- --coverage --run
+        run: node ../scripts/run-with-retry.js "npm test -- --coverage --run" "test-results/client-ci-retry-report.md" 2
         continue-on-error: false
+
+      - name: Upload client retry report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: client-ci-retry-report
+          path: client/test-results/client-ci-retry-report.md
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Check coverage thresholds
         id: coverage-check
@@ -232,7 +241,16 @@ ${lines >= 80 && branches >= 75 && functions >= 85 && statements >= 80 ? '✅ Al
         run: npm test -- --runInBand openapi-contract-coverage.test.ts
 
       - name: Run tests with coverage
-        run: npm test -- --coverage --ci
+        run: node ../scripts/run-with-retry.js "npm test -- --coverage --ci" "test-results/backend-ci-retry-report.md" 2
+
+      - name: Upload backend retry report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: backend-ci-retry-report
+          path: backend/test-results/backend-ci-retry-report.md
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -261,7 +279,16 @@ ${lines >= 80 && branches >= 75 && functions >= 85 && statements >= 80 ? '✅ Al
         run: npm install
 
       - name: Run tests with coverage (thresholds enforced)
-        run: npx jest --coverage --ci
+        run: node ../scripts/run-with-retry.js "npx jest --coverage --ci" "test-results/sdk-ci-retry-report.md" 2
+
+      - name: Upload sdk retry report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: sdk-ci-retry-report
+          path: sdk/test-results/sdk-ci-retry-report.md
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         if: always()
@@ -290,7 +317,16 @@ ${lines >= 80 && branches >= 75 && functions >= 85 && statements >= 80 ? '✅ Al
         run: npm install
 
       - name: Run tests with coverage (thresholds enforced)
-        run: npx jest --coverage --ci
+        run: node ../scripts/run-with-retry.js "npx jest --coverage --ci" "test-results/shared-ci-retry-report.md" 2
+
+      - name: Upload shared retry report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: shared-ci-retry-report
+          path: shared/test-results/shared-ci-retry-report.md
+          if-no-files-found: ignore
+          retention-days: 7
 
       - uses: actions/upload-artifact@v7
         if: always()

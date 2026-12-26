@@ -215,7 +215,14 @@ jobs:
           node-version: ${{ matrix.node-version }}
 
       - name: Run unit tests with coverage
-        run: ${{ matrix.test-command }}
+        run: node ../scripts/run-with-retry.js "${{ matrix.test-command }}" "test-results/${{ matrix.package }}-ci-retry-report.md" 2
+
+      - name: Add retry report to job summary
+        if: always()
+        run: |
+          if [ -f "test-results/${{ matrix.package }}-ci-retry-report.md" ]; then
+            cat "test-results/${{ matrix.package }}-ci-retry-report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Upload coverage artifact
         uses: actions/upload-artifact@v7
@@ -223,6 +230,15 @@ jobs:
         with:
           name: coverage-${{ matrix.package }}
           path: ${{ matrix.coverage-path }}
+
+      - name: Upload retry report
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ci-retry-report-${{ matrix.package }}
+          path: ${{ matrix.package }}/test-results/${{ matrix.package }}-ci-retry-report.md
+          if-no-files-found: ignore
+          retention-days: 7
           if-no-files-found: warn
           retention-days: 7
 

@@ -13,12 +13,13 @@
  * taxonomy prefixes).
  */
 
-const fs = require('fs');
-const path = require('path');
-const { execSync } = require('child_process');
-const { parseLabelsYaml } = require('./check-issue-governance');
+import fs from 'node:fs';
+import path from 'node:path';
+import { execSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { parseLabelsYaml } from './check-issue-governance.js';
 
-const REPO_ROOT = path.join(__dirname, '..');
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TAXONOMY_PREFIXES = ['area:', 'priority:', 'type:', 'risk:', 'status:'];
 
 function loadLocalLabels() {
@@ -121,8 +122,8 @@ function main() {
   process.exit(0);
 }
 
-if (require.main === module) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   main();
 }
 
-module.exports = { loadLocalLabels, fetchRemoteLabels, TAXONOMY_PREFIXES };
+export { loadLocalLabels, fetchRemoteLabels, TAXONOMY_PREFIXES };

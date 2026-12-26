@@ -51,6 +51,10 @@
   color: "fef2c0"
   description: "Testing and reliability"
 
+- name: "flaky"
+  color: "fbca04"
+  description: "Tracks flaky or quarantined tests requiring follow-up"
+
 # Priority Labels (aligned with remote repository)
 - name: "priority:p0"
   color: "d73a4a"

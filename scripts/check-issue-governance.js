@@ -7,10 +7,11 @@
  * Usage: node scripts/check-issue-governance.js
  * Exit code: 0 if valid, 1 if invalid
  */
-const fs = require('fs');
-const path = require('path');
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const REPO_ROOT = path.join(__dirname, '..');
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 
 /** Canonical colon-style labels (must match .github/labels.yml). */
 const EXPECTED_LABELS = [
@@ -26,6 +27,7 @@ const EXPECTED_LABELS = [
   'area:ops',
   'area:architecture',
   'area:quality',
+  'flaky',
   // Priorities
   'priority:p0',
   'priority:p1',
@@ -150,7 +152,10 @@ function checkTriagePolicy() {
       'grooming',
       'closure',
       'labels.yml',
-      'docs/archive/'
+      'docs/archive/',
+      'flake policy',
+      '`flaky`',
+      'one automatic retry'
     ];
 
     for (const phrase of requiredPhrases) {
@@ -242,11 +247,11 @@ function main() {
   console.log('\n✅ Issue Governance and Labels Taxonomy verified successfully!');
 }
 
-if (require.main === module) {
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
   main();
 }
 
-module.exports = {
+export {
   EXPECTED_LABELS,
   parseLabelsYaml,
   checkLabels,
