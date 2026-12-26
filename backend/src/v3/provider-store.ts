@@ -15,7 +15,7 @@ import {
   RegisteredRoute,
   SettlementStatus,
 } from './types';
-import { assertPositiveSafeInteger, ROUTE_UNITS, validatePricingSchedule, type PricingTier, type RouteUnit } from './pricing';
+import { assertPositiveSafeInteger, parseQuantityExtractor, ROUTE_UNITS, validatePricingSchedule, type PricingTier, type RouteUnit } from './pricing';
 import { generateProviderKey, parseProviderKey, secretMatchesHash } from './provider-credentials';
 import { compilePattern } from './route-pattern';
 export { compilePattern, type RoutePattern } from './route-pattern';

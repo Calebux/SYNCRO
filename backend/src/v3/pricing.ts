@@ -114,6 +114,48 @@ const JSON_PATH_SEGMENT = /^[A-Za-z_][A-Za-z0-9_-]*$/;
 const HEADER_NAME = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/;
 const NUMERIC = /^-?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?$/;
 
+export type ParsedQuantityExtractor =
+  | { kind: 'constant'; value: number }
+  | { kind: 'json'; segments: string[] }
+  | { kind: 'header'; name: string }
+  | { kind: 'bytes' };
+
+/**
+ * Validate a `quantityExtractor` string against the closed grammar above
+ * without evaluating it, so routes are rejected at registration instead of
+ * on their first paid call (#1951). Throws `invalid quantityExtractor ...`.
+ */
+export function parseQuantityExtractor(extractor: string): ParsedQuantityExtractor {
+  const fail = (reason: string): never => {
+    throw new Error(`invalid quantityExtractor "${extractor}": ${reason}`);
+  };
+  if (typeof extractor !== 'string' || extractor.length === 0) fail('must be a non-empty string');
+  const sep = extractor.indexOf(':');
+  if (sep === -1) fail('expected constant:N, json:<path>, header:<name> or bytes:response');
+  const form = extractor.slice(0, sep);
+  const arg = extractor.slice(sep + 1);
+  switch (form) {
+    case 'constant': {
+      const value = Number(arg);
+      if (!NUMERIC.test(arg) || !Number.isFinite(value) || value < 0) fail('constant needs a finite non-negative number');
+      return { kind: 'constant', value };
+    }
+    case 'json': {
+      const segments = arg.split('.');
+      if (arg.length === 0 || segments.some((segment) => !JSON_PATH_SEGMENT.test(segment))) fail('invalid JSON path');
+      return { kind: 'json', segments };
+    }
+    case 'header':
+      if (arg.length === 0 || !HEADER_NAME.test(arg)) fail('invalid header name');
+      return { kind: 'header', name: arg.toLowerCase() };
+    case 'bytes':
+      if (arg !== 'response') fail('only bytes:response is supported');
+      return { kind: 'bytes' };
+    default:
+      return fail(`unsupported form "${form}"`);
+  }
+}
+
 export function extractMeasuredQuantity(
   extractor: string,
   responseBody: unknown,

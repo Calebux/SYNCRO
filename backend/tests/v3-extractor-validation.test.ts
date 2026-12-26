@@ -26,33 +26,33 @@ import v3GatewayRouter from '../src/routes/v3-gateway';
 describe('parseQuantityExtractor', () => {
   describe('valid extractors', () => {
     it('accepts constant:1', () => {
-      expect(parseQuantityExtractor('constant:1')).toEqual({ kind: 'constant' });
+      expect(parseQuantityExtractor('constant:1')).toEqual({ kind: 'constant', value: 1 });
     });
 
     it('accepts a single-segment JSONPath', () => {
-      expect(parseQuantityExtractor('$.tokens')).toEqual({
-        kind: 'jsonpath',
+      expect(parseQuantityExtractor('json:tokens')).toEqual({
+        kind: 'json',
         segments: ['tokens'],
       });
     });
 
     it('accepts a multi-segment JSONPath', () => {
-      expect(parseQuantityExtractor('$.usage.total_tokens')).toEqual({
-        kind: 'jsonpath',
+      expect(parseQuantityExtractor('json:usage.total_tokens')).toEqual({
+        kind: 'json',
         segments: ['usage', 'total_tokens'],
       });
     });
 
     it('accepts a deeply nested path', () => {
-      expect(parseQuantityExtractor('$.a.b.c')).toEqual({
-        kind: 'jsonpath',
+      expect(parseQuantityExtractor('json:a.b.c')).toEqual({
+        kind: 'json',
         segments: ['a', 'b', 'c'],
       });
     });
 
     it('accepts underscore-prefixed field names', () => {
-      expect(parseQuantityExtractor('$._meta.count')).toEqual({
-        kind: 'jsonpath',
+      expect(parseQuantityExtractor('json:_meta.count')).toEqual({
+        kind: 'json',
         segments: ['_meta', 'count'],
       });
     });
@@ -60,26 +60,28 @@ describe('parseQuantityExtractor', () => {
 
   describe('invalid extractors', () => {
     const invalid = [
-      // wrong constant variants
-      'constant:2',
+      // constant needs a non-negative number
       'constant:',
       'constant',
-      // missing leading $.
+      'constant:abc',
+      'constant:-1',
+      // missing form prefix
       'tokens',
       '.tokens',
       // empty path
-      '$.',
-      '$',
+      'json:',
       // array subscript syntax (not in grammar)
-      '$.tokens[0]',
+      'json:tokens[0]',
       // numeric-prefixed segment
-      '$.0tokens',
+      'json:0tokens',
       // space in path
-      '$.a b',
+      'json:a b',
       // double-dot
-      '$.a..b',
+      'json:a..b',
       // trailing dot
-      '$.a.b.',
+      'json:a.b.',
+      // only bytes:response exists
+      'bytes:request',
       // arbitrary string
       'custom_extractor',
       // empty string (also caught by Zod min(1), but defence-in-depth)
@@ -101,7 +103,7 @@ function makeStore() {
 }
 
 function registerProvider(store: InMemoryProviderStore) {
-  const prov = store.registerProvider({
+  const { provider: prov } = store.registerProvider({
     identity: 'test',
     payoutAddress: 'GCEZWKCA5VLDNRLN3RPRJMRZOX3Z6G5CHCGDVG3AIR6YPV66SGJBW',
     upstreamBaseUrl: 'https://example.com',
@@ -142,7 +144,7 @@ describe('InMemoryProviderStore extractor validation (#1951)', () => {
           unit: 'token',
           priceStroops: 1,
           maxBillableUnits: 100,
-          quantityExtractor: '$.usage.tokens',
+          quantityExtractor: 'json:usage.tokens',
         }),
       ).not.toThrow();
     });
@@ -157,7 +159,7 @@ describe('InMemoryProviderStore extractor validation (#1951)', () => {
           method: 'POST',
           unit: 'call',
           priceStroops: 1,
-          quantityExtractor: 'constant:2',
+          quantityExtractor: 'constant:abc',
         }),
       ).toThrow(/invalid quantityExtractor/);
       // Nothing should have been stored.
@@ -198,7 +200,7 @@ describe('InMemoryProviderStore extractor validation (#1951)', () => {
       const route = setupRoute(store, p.providerId);
       expect(() =>
         store.reviseRoute(p.providerId, route.routeId, {
-          quantityExtractor: '$.tokens',
+          quantityExtractor: 'json:tokens',
           maxBillableUnits: 50,
           priceStroops: 2,
         }),
@@ -258,11 +260,13 @@ describe('v3 gateway route registration extractor validation (HTTP, #1951)', () 
 
     const challengeRes = await request(app)
       .post(`/api/v3/providers/${providerId}/payout-challenge`)
+      .set('x-provider-key', providerSecret)
       .send({});
     const challenge = challengeRes.body.data.challenge as string;
     const signature = Buffer.from(kp.sign(Buffer.from(challenge))).toString('base64');
     await request(app)
       .post(`/api/v3/providers/${providerId}/payout-verify`)
+      .set('x-provider-key', providerSecret)
       .send({ signature })
       .expect(200);
 
@@ -299,20 +303,20 @@ describe('v3 gateway route registration extractor validation (HTTP, #1951)', () 
         unit: 'token',
         priceStroops: 1,
         maxBillableUnits: 1000,
-        quantityExtractor: '$.usage.total_tokens',
+        quantityExtractor: 'json:usage.total_tokens',
       });
     expect(res.status).toBe(201);
   });
 
   const badExtractors = [
-    'constant:2',
+    'constant:abc',
     'constant:',
     'tokens',
     '$.tokens[0]',
     '$.0bad',
     'my_extractor',
-    '$.a..b',
-    '$.a.b.',
+    'json:a..b',
+    'json:a.b.',
   ];
 
   for (const extractor of badExtractors) {
@@ -356,7 +360,7 @@ describe('v3 gateway route registration extractor validation (HTTP, #1951)', () 
     const res = await request(app)
       .patch(`/api/v3/providers/${providerId}/routes/${routeId}`)
       .set('x-provider-key', providerSecret)
-      .send({ quantityExtractor: 'constant:99', priceStroops: 2 });
+      .send({ quantityExtractor: 'constant:abc', priceStroops: 2 });
 
     expect(res.status).toBe(400);
   });
@@ -384,12 +388,12 @@ describe('v3 gateway route registration extractor validation (HTTP, #1951)', () 
       .patch(`/api/v3/providers/${providerId}/routes/${routeId}`)
       .set('x-provider-key', providerSecret)
       .send({
-        quantityExtractor: '$.usage.tokens',
+        quantityExtractor: 'json:usage.tokens',
         maxBillableUnits: 200,
         priceStroops: 2,
       });
 
     expect(res.status).toBe(200);
-    expect(res.body.data.route.quantityExtractor).toBe('$.usage.tokens');
+    expect(res.body.data.route.quantityExtractor).toBe('json:usage.tokens');
   });
 });
