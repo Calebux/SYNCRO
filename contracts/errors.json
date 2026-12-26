@@ -425,6 +425,12 @@
       "global_code": 1627,
       "local_code": 28
     },
+    "1628": {
+      "contract": "payment-channel",
+      "variant": "TokenTransferFailed",
+      "global_code": 1628,
+      "local_code": 29
+    },
     "1700": {
       "contract": "contract-upgrade",
       "variant": "NotInitialized",
