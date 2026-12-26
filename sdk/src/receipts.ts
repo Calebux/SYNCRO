@@ -261,6 +261,7 @@ function verifyWithCachedKey(
     timestamp: receipt.timestamp,
     signerPublicKey: receipt.signerPublicKey,
     keyId: receiptWithId.keyId ?? 'primary-1',
+    ...(receipt.rateCardHash !== undefined ? { rateCardHash: receipt.rateCardHash } : {}),
   };
   try {
     const ok = verify(
