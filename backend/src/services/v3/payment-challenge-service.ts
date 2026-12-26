@@ -259,28 +259,6 @@ function decodeCanonicalBase64Json(headerValue: string): Record<string, unknown>
   if (headerValue.length % 4 !== 0 || !BASE64_PATTERN.test(headerValue)) {
     return null;
   }
-
-/** Canonical channel-state message signed by the payer and checked by the gateway. */
-export function channelStateProofMessage(proof: Pick<
-  PaymentProof,
-  'channelId' | 'sequenceNumber' | 'userBalance' | 'executorBalance' | 'nonce' | 'payerAddress' | 'requestHash'
->): string {
-  const unsigned = `${proof.channelId}:${proof.sequenceNumber}:${proof.userBalance}:${proof.executorBalance}:${proof.nonce}:${proof.payerAddress}`;
-  return proof.requestHash ? `${unsigned}:${proof.requestHash}` : unsigned;
-}
-
-function verifyPayerSignature(payload: string, signature: string, payerAddress: string): boolean {
-  try {
-    return Keypair.fromPublicKey(payerAddress).verify(
-      Buffer.from(payload, 'utf8'),
-      Buffer.from(signature, 'base64'),
-    );
-  } catch {
-    return false;
-  }
-}
-
-export function parsePaymentProof(headerValue: string): PaymentProof | null {
   try {
     const rawBuffer = Buffer.from(headerValue, 'base64');
     const raw = rawBuffer.toString('utf8');
@@ -407,6 +385,26 @@ export function serialisePaymentChallenge(challenge: ChallengeDetails): string {
 }
 
 export const serializePaymentChallenge = serialisePaymentChallenge;
+
+/** Canonical channel-state message signed by the payer and checked by the gateway. */
+export function channelStateProofMessage(proof: Pick<
+  PaymentProof,
+  'channelId' | 'sequenceNumber' | 'userBalance' | 'executorBalance' | 'nonce' | 'payerAddress' | 'requestHash'
+>): string {
+  const unsigned = `${proof.channelId}:${proof.sequenceNumber}:${proof.userBalance}:${proof.executorBalance}:${proof.nonce}:${proof.payerAddress}`;
+  return proof.requestHash ? `${unsigned}:${proof.requestHash}` : unsigned;
+}
+
+function verifyPayerSignature(payload: string, signature: string, payerAddress: string): boolean {
+  try {
+    return Keypair.fromPublicKey(payerAddress).verify(
+      Buffer.from(payload, 'utf8'),
+      Buffer.from(signature, 'base64'),
+    );
+  } catch {
+    return false;
+  }
+}
 
 export function parsePaymentProof(headerValue: string): PaymentProof | null {
   const parsed = decodeCanonicalBase64Json(headerValue);
