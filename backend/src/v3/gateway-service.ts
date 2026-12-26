@@ -25,6 +25,7 @@ import { v3NotificationDispatch } from '../services/v3-notification-dispatch';
 import {
   AgentRegistryGrant,
   GrantNotFoundError,
+  FxRateQuote,
   MeterDegradedError,
   MeterInsufficientFundsError,
   MeterRateLimitedError,
@@ -71,7 +72,7 @@ export interface PaidCallInput {
   body: unknown;
   query: Record<string, unknown>;
   agentId: string;
-  exchangeRate?: number | null;
+  fxRateQuote: FxRateQuote;
   channelId: string;
   stateNonce: number;
 }
@@ -724,7 +725,7 @@ export class V3GatewayService {
       quantity: actualUnits,
       amount,
       rateCardVersion: rateCard.versionId,
-      exchangeRate: input.exchangeRate ?? null,
+      fxRateQuote: input.fxRateQuote,
       channelId: input.channelId,
       stateNonce: input.stateNonce,
       requestMethod: input.method,

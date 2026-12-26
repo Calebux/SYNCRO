@@ -48,7 +48,9 @@ function receiptPayload(receipt: BrowserVerifiableReceipt): Record<string, unkno
     amount: receipt.amount,
     rateCardVersion: receipt.rateCardVersion,
     ...(receipt.rateCardHash === undefined ? {} : { rateCardHash: receipt.rateCardHash }),
-    exchangeRate: receipt.exchangeRate,
+    fxRate: receipt.fxRate,
+    fxSource: receipt.fxSource,
+    fxObservedAt: receipt.fxObservedAt,
     channelId: receipt.channelId,
     stateNonce: receipt.stateNonce,
     timestamp: receipt.timestamp,
@@ -68,7 +70,9 @@ function isPaidReceipt(value: unknown): value is BrowserVerifiableReceipt {
     && typeof receipt.amount === 'number'
     && typeof receipt.rateCardVersion === 'string'
     && (receipt.rateCardHash === undefined || typeof receipt.rateCardHash === 'string')
-    && (receipt.exchangeRate === null || typeof receipt.exchangeRate === 'number')
+    && typeof receipt.fxRate === 'number'
+    && typeof receipt.fxSource === 'string'
+    && typeof receipt.fxObservedAt === 'string'
     && typeof receipt.channelId === 'string'
     && typeof receipt.stateNonce === 'number'
     && typeof receipt.timestamp === 'string'

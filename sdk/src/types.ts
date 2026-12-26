@@ -47,7 +47,9 @@ export interface PaidReceiptPayload {
   quantity: number;
   amount: number;
   rateCardVersion: string;
-  exchangeRate: number | null;
+  fxRate: number;
+  fxSource: string;
+  fxObservedAt: string;
   channelId: string;
   stateNonce: number;
   timestamp: string;

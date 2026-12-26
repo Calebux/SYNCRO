@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto';
-import { PaidReceipt, PaidReceiptPayload } from './types';
+import { FxRateQuote, PaidReceipt, PaidReceiptPayload } from './types';
 
 export interface ReceiptIssueInput {
   receiptId: string;
@@ -8,7 +8,7 @@ export interface ReceiptIssueInput {
   quantity: number;
   amount: number;
   rateCardVersion: string;
-  exchangeRate: number | null;
+  fxRateQuote: FxRateQuote;
   channelId: string;
   stateNonce: number;
   requestMethod: string;
@@ -104,7 +104,9 @@ export class ReceiptService {
       quantity: input.quantity,
       amount: input.amount,
       rateCardVersion: input.rateCardVersion,
-      exchangeRate: input.exchangeRate,
+      fxRate: input.fxRateQuote.rate,
+      fxSource: input.fxRateQuote.source,
+      fxObservedAt: input.fxRateQuote.observedAt,
       channelId: input.channelId,
       stateNonce: input.stateNonce,
       timestamp: new Date().toISOString(),
@@ -165,7 +167,9 @@ export class ReceiptService {
       quantity: receipt.quantity,
       amount: receipt.amount,
       rateCardVersion: receipt.rateCardVersion,
-      exchangeRate: receipt.exchangeRate,
+      fxRate: receipt.fxRate,
+      fxSource: receipt.fxSource,
+      fxObservedAt: receipt.fxObservedAt,
       channelId: receipt.channelId,
       stateNonce: receipt.stateNonce,
       timestamp: receipt.timestamp,

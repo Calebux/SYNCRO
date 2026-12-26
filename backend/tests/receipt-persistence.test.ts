@@ -19,7 +19,7 @@ describe('receipt persistence', () => {
       quantity: 1,
       amount: 1,
       rateCardVersion: 'v3',
-      exchangeRate: null,
+      fxRateQuote: { rate: 1.25, source: 'gateway-config', observedAt: '2026-10-18T12:00:00.000Z' },
       channelId: 'channel-1',
       stateNonce: 1,
       requestMethod: 'GET',
