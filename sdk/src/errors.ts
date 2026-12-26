@@ -174,6 +174,198 @@ export class AuthError extends SyncroError {
   }
 }
 
+/** Reasons an agent session can be rejected. */
+export type SessionAuthReason = "expired" | "revoked" | "invalid" | "unknown";
+
+/**
+ * An agent session was rejected because it expired, was revoked, or is invalid.
+ *
+ * Extends {@link AuthError} so callers that catch `AuthError` keep working.
+ * Stable code: `SYNCRO_AUTH`
+ * Retryable: false — the session must be re-established.
+ */
+export class SessionAuthError extends AuthError {
+  /** Why the session was rejected. */
+  public readonly reason: SessionAuthReason;
+
+  constructor(
+    problem: ProblemDetails | string,
+    reason: SessionAuthReason = "unknown",
+  ) {
+    super(problem);
+    this.reason = reason;
+    this.name = "SessionAuthError";
+  }
+}
+
+/**
+ * A principal scope failed local validation before submission.
+ *
+ * Extends {@link ValidationError} so callers that catch `ValidationError`
+ * keep working.
+ * Stable code: `SYNCRO_VALIDATION`
+ * Retryable: false — the caller must fix the scope first.
+ */
+export class ScopeValidationError extends ValidationError {
+  /** The offending scope value, when available. */
+  public readonly scope?: unknown;
+
+  constructor(problem: ProblemDetails | string, scope?: unknown) {
+    super(problem);
+    this.scope = scope;
+    this.name = "ScopeValidationError";
+  }
+}
+
+/**
+ * A gateway error that does not map to a more specific SDK error subclass.
+ * Stable code: `SYNCRO_GATEWAY`
+ * Retryable: false by default.
+ */
+export class GatewayError extends SyncroError {
+  /** Raw gateway error code (e.g. "invalid_request"). */
+  public readonly gatewayCode?: string;
+
+  constructor(
+    problem: ProblemDetails | string,
+    gatewayCode?: string,
+    options: { code?: string; retryable?: boolean } = {},
+  ) {
+    super(problem, {
+      code: options.code ?? "SYNCRO_GATEWAY",
+      retryable: options.retryable ?? false,
+    });
+    this.gatewayCode = gatewayCode;
+    this.name = "GatewayError";
+  }
+}
+
+/**
+ * The gateway reported insufficient funds for the requested operation.
+ * Stable code: `SYNCRO_INSUFFICIENT_FUNDS`
+ * Retryable: false — the caller must top up.
+ */
+export class InsufficientFundsError extends SyncroError {
+  constructor(problem: ProblemDetails | string) {
+    super(problem, { code: "SYNCRO_INSUFFICIENT_FUNDS", retryable: false });
+  }
+}
+
+/**
+ * A rate card version supplied to the gateway is stale.
+ * Stable code: `SYNCRO_RATE_CARD_STALE`
+ * Retryable: false — re-read the current rate card and retry manually.
+ */
+export class RateCardVersionStaleError extends SyncroError {
+  constructor(problem: ProblemDetails | string) {
+    super(problem, { code: "SYNCRO_RATE_CARD_STALE", retryable: false });
+  }
+}
+
+/**
+ * The gateway's upstream dependency failed or timed out.
+ * Stable code: `SYNCRO_UPSTREAM`
+ * Retryable: true — transient upstream failures may succeed on retry.
+ */
+export class UpstreamError extends NetworkError {
+  /** Raw gateway error code (e.g. "upstream_timeout"). */
+  public readonly gatewayCode?: string;
+
+  constructor(problem: ProblemDetails | string, gatewayCode?: string) {
+    super(problem);
+    this.gatewayCode = gatewayCode;
+    this.name = "UpstreamError";
+  }
+}
+
+/** Gateway error codes emitted by the provider/principal management routes. */
+export type GatewayErrorCode =
+  | "invalid_request"
+  | "unauthorized"
+  | "forbidden"
+  | "not_found"
+  | "rate_limited"
+  | "upstream_error"
+  | "upstream_timeout"
+  | "insufficient_funds"
+  | "rate_card_version_stale"
+  | "internal_error";
+
+/**
+ * Map a gateway error payload to the appropriate typed SDK error subclass.
+ *
+ * Preserves the gateway error code on the returned error (as `gatewayCode`
+ * where the subclass supports it, and always in `detail`/`title` via the
+ * problem details) so callers can switch on either the class or the code.
+ *
+ * @param gatewayCode – the gateway taxonomy code (e.g. "rate_limited")
+ * @param data        – the raw gateway response body, if any
+ * @param status      – the HTTP status code, if known
+ * @param retryAfter  – Retry-After header value in seconds, if present
+ */
+export function mapGatewayError(
+  gatewayCode: string | undefined,
+  data: any,
+  status?: number,
+  retryAfter?: number,
+): SyncroError {
+  const code = gatewayCode ?? data?.code ?? data?.errorCode;
+  const problem: ProblemDetails = {
+    type: data?.type ?? "about:blank",
+    title: data?.title ?? code ?? "Gateway Error",
+    status: status ?? data?.status ?? 500,
+    detail: data?.detail ?? data?.error ?? data?.message ?? "Gateway error",
+    instance: data?.instance,
+    requestId: data?.requestId,
+    errors: data?.errors,
+  };
+
+  switch (code) {
+    case "invalid_request":
+      return new ValidationError(problem);
+    case "unauthorized":
+      return new AuthError(problem);
+    case "forbidden":
+      return new AuthError(problem);
+    case "not_found":
+      return new NotFoundError(problem);
+    case "rate_limited":
+      return new RateLimitError(problem, retryAfter);
+    case "upstream_error":
+      return new UpstreamError(problem, "upstream_error");
+    case "upstream_timeout":
+      return new UpstreamError(problem, "upstream_timeout");
+    case "insufficient_funds":
+      return new InsufficientFundsError(problem);
+    case "rate_card_version_stale":
+      return new RateCardVersionStaleError(problem);
+    case "internal_error":
+      return new NetworkError(problem);
+    default:
+      return new GatewayError(problem, code);
+  }
+}
+
+/**
+ * Convenience wrapper around {@link mapGatewayError} that also accepts an HTTP
+ * status code, falling back to the status-based mapping in
+ * {@link createApiError} when the gateway did not supply a taxonomy code.
+ */
+export function createGatewayApiError(
+  status: number,
+  data: any,
+  retryAfter?: number,
+): SyncroError {
+  const gatewayCode: string | undefined =
+    data?.code ?? data?.errorCode ?? data?.error?.code;
+
+  if (typeof gatewayCode === "string" && gatewayCode.length > 0) {
+    return mapGatewayError(gatewayCode, data, status, retryAfter);
+  }
+
+  return createApiError(status, data, retryAfter);
+}
+
 /**
  * Decoded contract error information.
  * 
@@ -339,6 +531,81 @@ export function createApiError(
     default:
       return new SyncroError(problem);
   }
+}
+
+/**
+ * Map a gateway error payload to the appropriate typed SDK error subclass.
+ *
+ * Preserves the gateway error code on the returned error (as `gatewayCode`
+ * where the subclass supports it, and always in `detail`/`title` via the
+ * problem details) so callers can switch on either the class or the code.
+ *
+ * @param gatewayCode – the gateway taxonomy code (e.g. "rate_limited")
+ * @param data        – the raw gateway response body, if any
+ * @param status      – the HTTP status code, if known
+ * @param retryAfter  – Retry-After header value in seconds, if present
+ */
+export function mapGatewayError(
+  gatewayCode: string | undefined,
+  data: any,
+  status?: number,
+  retryAfter?: number,
+): SyncroError {
+  const code = gatewayCode ?? data?.code ?? data?.errorCode;
+  const problem: ProblemDetails = {
+    type: data?.type ?? "about:blank",
+    title: data?.title ?? code ?? "Gateway Error",
+    status: status ?? data?.status ?? 500,
+    detail: data?.detail ?? data?.error ?? data?.message ?? "Gateway error",
+    instance: data?.instance,
+    requestId: data?.requestId,
+    errors: data?.errors,
+  };
+
+  switch (code) {
+    case "invalid_request":
+      return new ValidationError(problem);
+    case "unauthorized":
+      return new AuthError(problem);
+    case "forbidden":
+      return new AuthError(problem);
+    case "not_found":
+      return new NotFoundError(problem);
+    case "rate_limited":
+      return new RateLimitError(problem, retryAfter);
+    case "upstream_error":
+      return new UpstreamError(problem, "upstream_error");
+    case "upstream_timeout":
+      return new UpstreamError(problem, "upstream_timeout");
+    case "insufficient_funds":
+      return new InsufficientFundsError(problem);
+    case "rate_card_version_stale":
+      return new RateCardVersionStaleError(problem);
+    case "internal_error":
+      return new NetworkError(problem);
+    default:
+      return new GatewayError(problem, code);
+  }
+}
+
+/**
+ * Convenience wrapper around {@link mapGatewayError} that also accepts an HTTP
+ * status code, falling back to the status-based mapping in
+ * {@link createApiError} when the gateway did not supply a taxonomy code.
+ */
+export function createGatewayApiError(
+  status: number,
+  data: any,
+  retryAfter?: number,
+): SyncroError {
+  const gatewayCode: string | undefined =
+    data?.code ?? data?.errorCode ?? data?.error?.code;
+
+  if (typeof gatewayCode === "string" && gatewayCode.length > 0) {
+    return mapGatewayError(gatewayCode, data, status, retryAfter);
+  }
+
+  return createApiError(status, data, retryAfter);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
