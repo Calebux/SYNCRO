@@ -1,5 +1,5 @@
 import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign as edSign, verify as edVerify } from 'node:crypto';
-import { FxRateQuote, PaidReceipt, PaidReceiptPayload } from './types';
+import { FxRateQuote, PaidReceipt, PaidReceiptPayload, RefundReceipt, RefundReceiptPayload } from './types';
 
 export interface ReceiptIssueInput {
   receiptId: string;
@@ -57,7 +57,7 @@ function requestHash(method: string, path: string, query: Record<string, unknown
   return createHash('sha256').update(canonical).digest('hex');
 }
 
-function payloadMessage(payload: PaidReceiptPayload): string {
+function payloadMessage(payload: PaidReceiptPayload | RefundReceiptPayload): string {
   return stableStringify(payload);
 }
 
@@ -85,6 +85,7 @@ function loadKeyMaterial(): KeyMaterial {
 export class ReceiptService {
   private readonly keys = loadKeyMaterial();
   private readonly receipts = new Map<string, PaidReceipt>();
+  private readonly refundReceipts = new Map<string, RefundReceipt>();
   constructor(private readonly store?: ReceiptStore) {}
 
   signMessage(message: string): string {
@@ -124,6 +125,23 @@ export class ReceiptService {
     await this.store?.save(receipt);
     this.receipts.set(receipt.receiptId, receipt);
     return receipt;
+  }
+
+  async issueRefundReceipt(input: Omit<RefundReceiptPayload, 'timestamp' | 'signerPublicKey' | 'keyId'>): Promise<RefundReceipt> {
+    const payload: RefundReceiptPayload = {
+      ...input,
+      timestamp: new Date().toISOString(),
+      signerPublicKey: this.keys.publicKeyPem,
+      keyId: this.keys.keyId,
+    };
+    const signature = this.signMessage(payloadMessage(payload));
+    const receipt: RefundReceipt = { ...payload, signature };
+    this.refundReceipts.set(receipt.refundId, receipt);
+    return receipt;
+  }
+
+  getRefundReceipt(refundId: string): RefundReceipt | null {
+    return this.refundReceipts.get(refundId) ?? null;
   }
 
   /** Current + previous public keys for the well-known endpoint. Previous stays valid during the dispute window. */

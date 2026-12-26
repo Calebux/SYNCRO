@@ -88,6 +88,9 @@ export interface ReviseRouteInput {
 
 export interface RecordSettlementInput {
   providerId: string;
+  agentId?: string;
+  originalReceiptId?: string;
+  refundId?: string;
   routeId: string;
   receiptId: string;
   method: string;
@@ -101,7 +104,6 @@ export interface RecordSettlementInput {
   status: SettlementStatus;
   meteredAt: string;
   channelId: string;
-  agentId?: string;
 }
 
 /** Input for creating a pending payout address change (requires verified challenge). */
@@ -841,6 +843,9 @@ export class InMemoryProviderStore {
     const settlement: ProviderSettlement = {
       settlementId: randomUUID(),
       providerId: input.providerId,
+      agentId: input.agentId,
+      originalReceiptId: input.originalReceiptId,
+      refundId: input.refundId,
       routeId: input.routeId,
       receiptId: input.receiptId,
       method: input.method,
@@ -858,6 +863,21 @@ export class InMemoryProviderStore {
     };
     this.settlements.set(settlement.settlementId, settlement);
     return { ...settlement };
+  }
+
+  findSettlement(receiptId: string): ProviderSettlement | null {
+    return [...this.settlements.values()].find((row) => row.receiptId === receiptId) ?? null;
+  }
+
+  findRefund(refundId: string): ProviderSettlement | null {
+    return [...this.settlements.values()].find((row) => row.refundId === refundId) ?? null;
+  }
+
+  refundedAmount(receiptId: string): number {
+    return [...this.settlements.values()].reduce(
+      (total, row) => total + (row.originalReceiptId === receiptId ? Math.max(0, -row.amount) : 0),
+      0,
+    );
   }
 
   listSettlements(providerId: string): ProviderSettlement[] {
