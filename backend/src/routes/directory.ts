@@ -96,6 +96,27 @@ export function createDirectoryRouter(directory: DirectoryService, requireProvid
    * Get a specific provider's directory entry.
    * Returns 404 if not opted in.
    */
+  router.get('/my-listing', requireProviderAuth, (req: ProviderAuthenticatedRequest, res: Response) => {
+    try {
+      if (!req.provider) {
+        return res.status(401).json({ error: 'Provider authentication required' });
+      }
+
+      const entry = directory.getEntry(req.provider.providerId);
+      if (!entry) {
+        return res.status(404).json({
+          error: 'Not listed in directory',
+          message: 'Use POST /api/v3/directory/opt-in to join the directory',
+        });
+      }
+
+      return res.json({ data: entry });
+    } catch (error) {
+      logger.error('Failed to fetch own listing', { error, providerId: req.provider?.providerId });
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+  });
+
   router.get('/:providerId', (req: Request, res: Response) => {
     try {
       const providerId = req.params.providerId;
@@ -195,26 +216,5 @@ export function createDirectoryRouter(directory: DirectoryService, requireProvid
    * Get the authenticated provider's own directory entry.
    * Shows what agents see when they query the directory.
    */
-  router.get('/my-listing', requireProviderAuth, (req: ProviderAuthenticatedRequest, res: Response) => {
-    try {
-      if (!req.provider) {
-        return res.status(401).json({ error: 'Provider authentication required' });
-      }
-
-      const entry = directory.getEntry(req.provider.providerId);
-      if (!entry) {
-        return res.status(404).json({ 
-          error: 'Not listed in directory',
-          message: 'Use POST /api/v3/directory/opt-in to join the directory',
-        });
-      }
-
-      return res.json({ data: entry });
-    } catch (error) {
-      logger.error('Failed to fetch own listing', { error, providerId: req.provider?.providerId });
-      return res.status(500).json({ error: 'Internal server error' });
-    }
-  });
-
   return router;
 }
