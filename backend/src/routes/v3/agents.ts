@@ -88,14 +88,31 @@ export function createAgentConsoleRouter(
       }
     } catch(error) { return sendError(res,error); }
   });
-  router.get('/principal-budget',requireSession,(req:PrincipalRequest,res)=>{
-    try { return res.json({data:service.principalBudget(req.principalPublicKey!)}); } catch(error) { return sendError(res,error); }
-  });
-  router.post('/principal-budget',requireSession,(req:PrincipalRequest,res)=>{
-    const parsed=z.object({amount:z.number().positive().max(1_000_000)}).safeParse(req.body);
-    if(!parsed.success) return sendValidation(res,parsed.error);
-    try { return res.json({data:service.setPrincipalDailyLimit(req.principalPublicKey!,parsed.data.amount)}); } catch(error) { return sendError(res,error); }
-  });
-  return router;
-}
+  router.get('/principal-budget', requireSession, async (req, res) => {
+  try {
+    return res.json({
+      data: await service.getPrincipalBudget(req.principalPublicKey!),
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+});
+  router.post('/principal-budget', requireSession, async (req: PrincipalRequest, res) => {
+  const parsed = z.object({
+    amount: z.number().positive().max(1_000_000),
+  }).safeParse(req.body);
+
+  if (!parsed.success) return sendValidation(res, parsed.error);
+
+  try {
+    return res.json({
+      data: await service.setPrincipalDailyLimit(
+        req.principalPublicKey!,
+        parsed.data.amount,
+      ),
+    });
+  } catch (error) {
+    return sendError(res, error);
+  }
+});
 export default createAgentConsoleRouter();
